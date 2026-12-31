@@ -549,9 +549,111 @@ impl FadeRamp {
     }
 }
 
+struct OpeningSession {
+    generation: u64,
+    cancel: Arc<AtomicBool>,
+}
+
+impl OpeningSession {
+    fn cancel(self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+struct PlaybackSession {
+    #[allow(dead_code)]
+    generation: u64,
+    control: Arc<DecodeControl>,
+}
+
+impl PlaybackSession {
+    fn cancel(&self) {
+        self.control.cancel();
+    }
+}
+
+struct SessionCoordinator {
+    generation: u64,
+    opening: Option<OpeningSession>,
+    active: Option<PlaybackSession>,
+}
+
+impl SessionCoordinator {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            opening: None,
+            active: None,
+        }
+    }
+
+    fn begin_open(&mut self) -> (u64, Arc<AtomicBool>) {
+        self.cancel_opening();
+        self.generation += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.opening = Some(OpeningSession {
+            generation: self.generation,
+            cancel: cancel.clone(),
+        });
+        (self.generation, cancel)
+    }
+
+    fn accept_ready(
+        &mut self,
+        res_gen: u64,
+        control: Arc<DecodeControl>,
+    ) -> Option<PlaybackSession> {
+        if res_gen != self.generation {
+            control.cancel();
+            return None;
+        }
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|o| o.generation == res_gen)
+        {
+            // Transfer ownership without setting the cancel flag so the active decoder stays alive.
+            self.opening = None;
+        }
+        Some(PlaybackSession {
+            generation: res_gen,
+            control,
+        })
+    }
+
+    fn mark_open_failed(&mut self, res_gen: u64) -> bool {
+        if self
+            .opening
+            .as_ref()
+            .is_some_and(|o| o.generation == res_gen)
+        {
+            self.opening = None;
+        }
+        res_gen == self.generation
+    }
+
+    fn cancel_opening(&mut self) {
+        if let Some(opening) = self.opening.take() {
+            opening.cancel();
+        }
+    }
+
+    fn cancel_active(&mut self) {
+        if let Some(active) = self.active.take() {
+            active.cancel();
+        }
+    }
+
+    fn bump_generation_and_cancel_all(&mut self) {
+        self.cancel_opening();
+        self.generation += 1;
+        self.cancel_active();
+    }
+}
+
 struct FadingOutBranch {
     sink: Sink,
-    control: Option<Arc<DecodeControl>>,
+    session: Option<PlaybackSession>,
     ramp: FadeRamp,
 }
 
@@ -631,13 +733,10 @@ fn cancel_token(slot: &mut Option<Arc<AtomicBool>>) {
 
 fn submit_reopen_track(
     source: &CurrentTrackSource,
-    generation: u64,
     open_worker: &LatestSlotWorker<OpenJob>,
-    active_open_cancel: &mut Option<Arc<AtomicBool>>,
+    sessions: &mut SessionCoordinator,
 ) {
-    cancel_token(active_open_cancel);
-    let cancel = Arc::new(AtomicBool::new(false));
-    *active_open_cancel = Some(cancel.clone());
+    let (generation, cancel) = sessions.begin_open();
     match source {
         CurrentTrackSource::Network {
             url,
@@ -847,7 +946,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
         };
 
     let mut sink: Option<Sink> = None;
-    let mut decode_ctrl: Option<Arc<DecodeControl>> = None;
+    let mut sessions = SessionCoordinator::new();
     let mut fading_out: Option<FadingOutBranch> = None;
     let mut fade_in: Option<FadeRamp> = None;
     let mut prefetched: Option<PrefetchedTrack> = None;
@@ -860,11 +959,9 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
     let mut pending_pause = false;
     let mut pending_seek: Option<f64> = None;
     let mut finished_emitted = false;
-    let mut generation: u64 = 0;
 
     let mut pending_cmd: Option<AudioCommand> = None;
     let mut pending_open: Option<OpenResult> = None;
-    let mut active_open_cancel: Option<Arc<AtomicBool>> = None;
     let mut active_prefetch_cancel: Option<Arc<AtomicBool>> = None;
     let mut last_health_check = Instant::now();
 
@@ -881,17 +978,15 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     muted,
                 } => {
                     cancel_token(&mut active_prefetch_cancel);
-                    cancel_token(&mut active_open_cancel);
-                    generation += 1;
-                    let this_gen = generation;
+                    let (this_gen, cancel) = sessions.begin_open();
                     pending_pause = false;
                     pending_seek = None;
                     current_amplitude = amplitude;
                     current_muted = muted;
 
                     if let Some(old_fade) = fading_out.take() {
-                        if let Some(c) = old_fade.control {
-                            c.cancel();
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
                         }
                         old_fade.sink.stop();
                     }
@@ -899,14 +994,14 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
 
                     if crossfade_secs > 0.05 && track_loaded && output.is_some() {
                         if let Some(old_sink) = sink.take() {
-                            let old_ctrl = decode_ctrl.take();
-                            let (sr, ch, played) = old_ctrl
+                            let old_session = sessions.active.take();
+                            let (sr, ch, played) = old_session
                                 .as_ref()
-                                .map(|c| {
+                                .map(|s| {
                                     (
-                                        c.sample_rate,
-                                        c.channels,
-                                        c.played_samples.load(Ordering::Relaxed),
+                                        s.control.sample_rate,
+                                        s.control.channels,
+                                        s.control.played_samples.load(Ordering::Relaxed),
                                     )
                                 })
                                 .unwrap_or((48_000, 2, 0));
@@ -924,14 +1019,12 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             ));
                             fading_out = Some(FadingOutBranch {
                                 sink: old_sink,
-                                control: old_ctrl,
+                                session: old_session,
                                 ramp,
                             });
                         }
                     } else {
-                        if let Some(old_ctrl) = decode_ctrl.take() {
-                            old_ctrl.cancel();
-                        }
+                        sessions.cancel_active();
                         if let Some(old_sink) = sink.take() {
                             old_sink.stop();
                         }
@@ -975,8 +1068,6 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                         old.cancel.store(true, Ordering::Release);
                     }
 
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    active_open_cancel = Some(cancel.clone());
                     open_worker.submit(OpenJob::Network {
                         generation: this_gen,
                         url,
@@ -993,17 +1084,15 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     muted,
                 } => {
                     cancel_token(&mut active_prefetch_cancel);
-                    cancel_token(&mut active_open_cancel);
-                    generation += 1;
-                    let this_gen = generation;
+                    let (this_gen, cancel) = sessions.begin_open();
                     pending_pause = false;
                     pending_seek = None;
                     current_amplitude = amplitude;
                     current_muted = muted;
 
                     if let Some(old_fade) = fading_out.take() {
-                        if let Some(c) = old_fade.control {
-                            c.cancel();
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
                         }
                         old_fade.sink.stop();
                     }
@@ -1011,14 +1100,14 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
 
                     if crossfade_secs > 0.05 && track_loaded && output.is_some() {
                         if let Some(old_sink) = sink.take() {
-                            let old_ctrl = decode_ctrl.take();
-                            let (sr, ch, played) = old_ctrl
+                            let old_session = sessions.active.take();
+                            let (sr, ch, played) = old_session
                                 .as_ref()
-                                .map(|c| {
+                                .map(|s| {
                                     (
-                                        c.sample_rate,
-                                        c.channels,
-                                        c.played_samples.load(Ordering::Relaxed),
+                                        s.control.sample_rate,
+                                        s.control.channels,
+                                        s.control.played_samples.load(Ordering::Relaxed),
                                     )
                                 })
                                 .unwrap_or((48_000, 2, 0));
@@ -1036,14 +1125,12 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             ));
                             fading_out = Some(FadingOutBranch {
                                 sink: old_sink,
-                                control: old_ctrl,
+                                session: old_session,
                                 ramp,
                             });
                         }
                     } else {
-                        if let Some(old_ctrl) = decode_ctrl.take() {
-                            old_ctrl.cancel();
-                        }
+                        sessions.cancel_active();
                         if let Some(old_sink) = sink.take() {
                             old_sink.stop();
                         }
@@ -1067,8 +1154,6 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                         old.cancel.store(true, Ordering::Release);
                     }
 
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    active_open_cancel = Some(cancel.clone());
                     open_worker.submit(OpenJob::File {
                         generation: this_gen,
                         path,
@@ -1142,21 +1227,17 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                         old.cancel.store(true, Ordering::Release);
                     }
                     cancel_token(&mut active_prefetch_cancel);
-                    cancel_token(&mut active_open_cancel);
-                    generation += 1;
+                    sessions.bump_generation_and_cancel_all();
                     current_track = None;
                     pending_seek = None;
                     pending_pause = false;
                     if let Some(old_fade) = fading_out.take() {
-                        if let Some(c) = old_fade.control {
-                            c.cancel();
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
                         }
                         old_fade.sink.stop();
                     }
                     fade_in = None;
-                    if let Some(old_ctrl) = decode_ctrl.take() {
-                        old_ctrl.cancel();
-                    }
                     if let Some(old) = sink.take() {
                         old.stop();
                     }
@@ -1171,8 +1252,8 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     }
                 }
                 AudioCommand::Seek(secs) => {
-                    if let Some(ref ctrl) = decode_ctrl {
-                        ctrl.request_seek(secs);
+                    if let Some(ref session) = sessions.active {
+                        session.control.request_seek(secs);
                     } else {
                         pending_seek = Some(secs);
                     }
@@ -1229,23 +1310,22 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             let new_name = new_output.device_name.clone();
                             let was_paused = pending_pause
                                 || sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
-                            let resume_pos = decode_ctrl
+                            let resume_pos = sessions
+                                .active
                                 .as_ref()
-                                .map(|c| c.position_secs())
+                                .map(|s| s.control.position_secs())
                                 .or(pending_seek);
 
                             if let Some(old_fade) = fading_out.take() {
-                                if let Some(c) = old_fade.control {
-                                    c.cancel();
+                                if let Some(s) = old_fade.session {
+                                    s.cancel();
                                 }
                                 old_fade.sink.stop();
                             }
                             fade_in = None;
 
-                            if track_loaded || decode_ctrl.is_some() {
-                                if let Some(old_ctrl) = decode_ctrl.take() {
-                                    old_ctrl.cancel();
-                                }
+                            if track_loaded || sessions.active.is_some() {
+                                sessions.cancel_active();
                                 if let Some(old_sink) = sink.take() {
                                     old_sink.stop();
                                 }
@@ -1253,17 +1333,11 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                                 recovery.mark_ready();
 
                                 if let Some(ref src) = current_track {
-                                    generation += 1;
                                     pending_seek = resume_pos;
                                     pending_pause = was_paused;
                                     track_loaded = false;
                                     finished_emitted = false;
-                                    submit_reopen_track(
-                                        src,
-                                        generation,
-                                        &open_worker,
-                                        &mut active_open_cancel,
-                                    );
+                                    submit_reopen_track(src, &open_worker, &mut sessions);
                                 }
                             } else {
                                 output = Some(new_output);
@@ -1303,24 +1377,23 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                         "Active audio output device disconnected or changed"
                     );
                     if track_loaded {
-                        let resume_pos = decode_ctrl
+                        let resume_pos = sessions
+                            .active
                             .as_ref()
-                            .map(|c| c.position_secs())
+                            .map(|s| s.control.position_secs())
                             .or(pending_seek);
                         pending_seek = resume_pos;
                         // Never unexpectedly play through speakers when headphones disconnect
                         pending_pause = true;
                     }
                     if let Some(old_fade) = fading_out.take() {
-                        if let Some(c) = old_fade.control {
-                            c.cancel();
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
                         }
                         old_fade.sink.stop();
                     }
                     fade_in = None;
-                    if let Some(old_ctrl) = decode_ctrl.take() {
-                        old_ctrl.cancel();
-                    }
+                    sessions.cancel_active();
                     if let Some(old_sink) = sink.take() {
                         old_sink.stop();
                     }
@@ -1354,13 +1427,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     }
                     if let Some(ref src) = current_track {
                         if !finished_emitted {
-                            generation += 1;
-                            submit_reopen_track(
-                                src,
-                                generation,
-                                &open_worker,
-                                &mut active_open_cancel,
-                            );
+                            submit_reopen_track(src, &open_worker, &mut sessions);
                         }
                     }
                 }
@@ -1391,10 +1458,9 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     opened,
                 } => {
                     let opened = *opened;
-                    if res_gen != generation {
-                        opened.control.cancel();
+                    let Some(new_session) = sessions.accept_ready(res_gen, opened.control) else {
                         continue;
-                    }
+                    };
                     if let Some(CurrentTrackSource::Network {
                         stream_template: ref mut slot,
                         ..
@@ -1404,7 +1470,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     }
 
                     let Some(ref active_out) = output else {
-                        opened.control.cancel();
+                        new_session.cancel();
                         if let Ok(mut s) = status.lock() {
                             s.last_error = Some("No audio output device available".to_string());
                             s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
@@ -1417,8 +1483,8 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             if crossfade_secs > 0.05 && fading_out.is_some() {
                                 let ramp = FadeRamp::new(
                                     Duration::from_secs_f32(crossfade_secs),
-                                    opened.control.sample_rate,
-                                    opened.control.channels,
+                                    new_session.control.sample_rate,
+                                    new_session.control.channels,
                                     0,
                                     true,
                                 );
@@ -1439,7 +1505,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             new_sink.set_speed(current_speed);
                             let dsp_source = DspSource::new(opened.source, dsp.clone());
                             if let Some(pos) = pending_seek.take() {
-                                opened.control.request_seek(pos);
+                                new_session.control.request_seek(pos);
                             }
                             if pending_pause {
                                 new_sink.pause();
@@ -1449,7 +1515,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                                 new_sink.play();
                             }
                             sink = Some(new_sink);
-                            decode_ctrl = Some(opened.control);
+                            sessions.active = Some(new_session);
                             track_loaded = true;
                             finished_emitted = false;
                             if let Ok(mut s) = status.lock() {
@@ -1463,7 +1529,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             info!("Started native symphonia+rodio+DSP audio playback");
                         }
                         Err(e) => {
-                            opened.control.cancel();
+                            new_session.cancel();
                             error!("Failed to create audio Sink: {e}");
                             if let Ok(mut s) = status.lock() {
                                 s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
@@ -1476,7 +1542,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     generation: res_gen,
                     error: err_msg,
                 } => {
-                    if res_gen != generation {
+                    if !sessions.mark_open_failed(res_gen) {
                         continue;
                     }
                     error!("Failed to open audio decode session: {err_msg}");
@@ -1490,14 +1556,14 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
 
         if let Some(ref mut branch) = fading_out {
             let is_paused = pending_pause || branch.sink.is_paused();
-            if let Some(ref ctrl) = branch.control {
-                let played = ctrl.played_samples.load(Ordering::Relaxed);
+            if let Some(ref s) = branch.session {
+                let played = s.control.played_samples.load(Ordering::Relaxed);
                 branch.ramp.advance_from_samples(played, is_paused);
             }
             if branch.ramp.is_complete() || branch.sink.empty() {
                 if let Some(finished_branch) = fading_out.take() {
-                    if let Some(c) = finished_branch.control {
-                        c.cancel();
+                    if let Some(s) = finished_branch.session {
+                        s.cancel();
                     }
                     finished_branch.sink.stop();
                 }
@@ -1513,8 +1579,8 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
         if let Some(ref mut ramp) = fade_in {
             if let Some(ref active_sink) = sink {
                 let is_paused = pending_pause || active_sink.is_paused();
-                if let Some(ref ctrl) = decode_ctrl {
-                    let played = ctrl.played_samples.load(Ordering::Relaxed);
+                if let Some(ref s) = sessions.active {
+                    let played = s.control.played_samples.load(Ordering::Relaxed);
                     ramp.advance_from_samples(played, is_paused);
                 }
                 active_sink.set_volume(effective_volume(
@@ -1533,16 +1599,13 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
         if let Some(ref active_sink) = sink {
             let is_empty = active_sink.empty();
             let is_paused = active_sink.is_paused();
-            let pos = decode_ctrl
-                .as_ref()
+            let active_ctrl = sessions.active.as_ref().map(|s| &s.control);
+            let pos = active_ctrl
                 .map(|c| c.position_secs())
                 .unwrap_or_else(|| active_sink.get_pos().as_secs_f64());
-            let reached_eof = decode_ctrl.as_ref().map(|c| c.is_eof()).unwrap_or(false);
-            let err = decode_ctrl.as_ref().and_then(|c| c.last_error());
-            let underruns = decode_ctrl
-                .as_ref()
-                .map(|c| c.underrun_samples())
-                .unwrap_or(0);
+            let reached_eof = active_ctrl.map(|c| c.is_eof()).unwrap_or(false);
+            let err = active_ctrl.and_then(|c| c.last_error());
+            let underruns = active_ctrl.map(|c| c.underrun_samples()).unwrap_or(0);
 
             if let Ok(mut s) = status.lock() {
                 s.position_secs = pos;
@@ -1576,18 +1639,15 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                 Ok(cmd) => pending_cmd = Some(cmd),
                 Err(_) => {
                     cancel_token(&mut active_prefetch_cancel);
-                    cancel_token(&mut active_open_cancel);
+                    sessions.bump_generation_and_cancel_all();
                     if let Some(old) = prefetched.take() {
                         old.cancel.store(true, Ordering::Release);
                     }
                     if let Some(old_fade) = fading_out.take() {
-                        if let Some(c) = old_fade.control {
-                            c.cancel();
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
                         }
                         old_fade.sink.stop();
-                    }
-                    if let Some(ctrl) = decode_ctrl.take() {
-                        ctrl.cancel();
                     }
                     if let Some(old_sink) = sink.take() {
                         old_sink.stop();
@@ -1704,5 +1764,119 @@ mod tests {
             assert_eq!(recovery.state, AudioDeviceState::Ready);
             assert!(!recovery.should_retry(t0 + Duration::from_secs(10)));
         }
+    }
+
+    fn test_decode_control(cancel: Arc<AtomicBool>) -> Arc<DecodeControl> {
+        Arc::new(DecodeControl {
+            cancel,
+            flush: Arc::new(AtomicBool::new(false)),
+            seek_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+            seek_base_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            played_samples: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            underrun_samples: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            sample_rate: 48_000,
+            channels: 2,
+            active: Arc::new(AtomicBool::new(true)),
+            eof_reached: Arc::new(AtomicBool::new(false)),
+            decode_error: Arc::new(Mutex::new(None)),
+        })
+    }
+
+    #[test]
+    fn session_lifecycle_crossfade_a_to_b_preserves_outgoing_decoder_until_fade_complete() {
+        let mut sessions = SessionCoordinator::new();
+
+        let (gen_a, cancel_a) = sessions.begin_open();
+        let ctrl_a = test_decode_control(cancel_a.clone());
+        let sess_a = sessions
+            .accept_ready(gen_a, ctrl_a)
+            .expect("track A should be accepted");
+        sessions.active = Some(sess_a);
+        assert!(!cancel_a.load(Ordering::Acquire));
+
+        // Begin opening track B while track A transitions to fading out.
+        let (gen_b, cancel_b) = sessions.begin_open();
+        let fading_a = sessions.active.take();
+        assert!(
+            !cancel_a.load(Ordering::Acquire),
+            "track A must NOT be cancelled when track B starts opening"
+        );
+
+        // Track B finishes opening.
+        let ctrl_b = test_decode_control(cancel_b.clone());
+        let sess_b = sessions
+            .accept_ready(gen_b, ctrl_b)
+            .expect("track B should be accepted");
+        sessions.active = Some(sess_b);
+        assert!(
+            !cancel_a.load(Ordering::Acquire),
+            "track A must NOT be cancelled when track B becomes Ready"
+        );
+        assert!(!cancel_b.load(Ordering::Acquire));
+
+        // Only when crossfade completes should outgoing session A be cancelled.
+        fading_a.unwrap().cancel();
+        assert!(cancel_a.load(Ordering::Acquire));
+        assert!(!cancel_b.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn session_lifecycle_rapid_a_to_b_to_c_cancels_obsolete_open_and_stale_ready() {
+        let mut sessions = SessionCoordinator::new();
+
+        let (gen_a, cancel_a) = sessions.begin_open();
+        let sess_a = sessions
+            .accept_ready(gen_a, test_decode_control(cancel_a.clone()))
+            .unwrap();
+        sessions.active = Some(sess_a);
+
+        let (gen_b, cancel_b) = sessions.begin_open();
+        let fading_a = sessions.active.take();
+
+        // Rapidly switch to C before B finishes opening.
+        let (gen_c, cancel_c) = sessions.begin_open();
+        assert!(
+            cancel_b.load(Ordering::Acquire),
+            "obsolete opening B must be cancelled when C starts"
+        );
+        assert!(
+            !cancel_a.load(Ordering::Acquire),
+            "fading track A should remain alive until fade finishes or is replaced"
+        );
+
+        // Stale Ready from B must be cancelled without disturbing C.
+        assert!(sessions
+            .accept_ready(gen_b, test_decode_control(cancel_b.clone()))
+            .is_none());
+        assert!(!cancel_c.load(Ordering::Acquire));
+
+        // Ready from C succeeds.
+        let sess_c = sessions
+            .accept_ready(gen_c, test_decode_control(cancel_c.clone()))
+            .unwrap();
+        sessions.active = Some(sess_c);
+        assert!(!cancel_c.load(Ordering::Acquire));
+        drop(fading_a);
+    }
+
+    #[test]
+    fn session_lifecycle_stop_and_shutdown_cancel_all_states() {
+        let mut sessions = SessionCoordinator::new();
+
+        let (gen_a, cancel_a) = sessions.begin_open();
+        let sess_a = sessions
+            .accept_ready(gen_a, test_decode_control(cancel_a.clone()))
+            .unwrap();
+        sessions.active = Some(sess_a);
+
+        let (_gen_b, cancel_b) = sessions.begin_open();
+        assert!(!cancel_a.load(Ordering::Acquire));
+        assert!(!cancel_b.load(Ordering::Acquire));
+
+        sessions.bump_generation_and_cancel_all();
+        assert!(cancel_a.load(Ordering::Acquire));
+        assert!(cancel_b.load(Ordering::Acquire));
+        assert!(sessions.active.is_none());
+        assert!(sessions.opening.is_none());
     }
 }
