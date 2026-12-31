@@ -1,6 +1,6 @@
 pub mod api_v1;
 
-use api_v1::{build_router, CompanionSharedState, MAX_PENDING_AUTH_PROMPTS};
+use api_v1::{build_router, CompanionSharedState, MAX_PENDING_AUTH_PROMPTS, MAX_WS_CONNECTIONS};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,6 +31,7 @@ impl CompanionServerHandle {
             config,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
 
         let router = build_router(shared, cors_wildcard);

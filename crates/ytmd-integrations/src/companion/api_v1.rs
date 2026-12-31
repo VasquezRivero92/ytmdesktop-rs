@@ -25,6 +25,11 @@ pub const MAX_TEMP_CODES: usize = 64;
 pub const MAX_APP_ID_LEN: usize = 128;
 pub const MAX_APP_NAME_LEN: usize = 128;
 pub const MAX_PENDING_AUTH_PROMPTS: usize = 8;
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_WS_CONNECTIONS: usize = 16;
+pub const MAX_COMMAND_LEN: usize = 64;
+pub const MAX_ID_LEN: usize = 128;
+const REQUEST_CODE_COOLDOWN: Duration = Duration::from_secs(2);
 const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const WS_AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -36,6 +41,7 @@ pub struct CompanionSharedState {
     pub config: Arc<RwLock<AppConfig>>,
     pub temp_codes: Arc<RwLock<HashMap<String, TempAuthEntry>>>,
     pub auth_prompt_permits: Arc<Semaphore>,
+    pub ws_permits: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -43,6 +49,7 @@ pub struct TempAuthEntry {
     pub app_id: String,
     pub app_name: String,
     pub code: String,
+    pub created_at: Instant,
     pub expires_at: Instant,
 }
 
@@ -104,6 +111,7 @@ pub fn build_router(shared: CompanionSharedState, cors_wildcard: bool) -> Router
         .route("/api/v1/auth/requestcode", post(post_request_code))
         .route("/api/v1/auth/request", post(post_request_token))
         .route("/api/v1/realtime", get(ws_realtime))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .layer(cors)
         .with_state(shared)
 }
@@ -162,6 +170,13 @@ async fn post_command(
         )
             .into_response();
     }
+    if body.command.len() > MAX_COMMAND_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_COMMAND" })),
+        )
+            .into_response();
+    }
 
     let cmd = match body.command.as_str() {
         "playPause" => Some(PlayerCommand::PlayPause),
@@ -210,6 +225,15 @@ async fn post_command(
                 .and_then(|d| d.get("playlistId"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            if video_id.as_ref().is_some_and(|s| s.len() > MAX_ID_LEN)
+                || playlist_id.as_ref().is_some_and(|s| s.len() > MAX_ID_LEN)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "INVALID_ID_LENGTH" })),
+                )
+                    .into_response();
+            }
             match video_id {
                 Some(vid) => Some(PlayerCommand::PlayVideo {
                     video_id: vid,
@@ -272,6 +296,15 @@ async fn post_command(
                 .and_then(|d| d.get("playlistId"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            if video_id.as_ref().is_some_and(|s| s.len() > MAX_ID_LEN)
+                || playlist_id.as_ref().is_some_and(|s| s.len() > MAX_ID_LEN)
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "INVALID_ID_LENGTH" })),
+                )
+                    .into_response();
+            }
             let index = body
                 .data
                 .as_ref()
@@ -400,11 +433,21 @@ async fn post_request_code(
         app_id: app_id.to_string(),
         app_name: app_name.to_string(),
         code: code.clone(),
+        created_at: now,
         expires_at: now + Duration::from_secs(30),
     };
     {
         let mut codes = shared.temp_codes.write().await;
         codes.retain(|_, v| v.expires_at > now);
+        if codes.get(app_id).is_some_and(|prev| {
+            now.saturating_duration_since(prev.created_at) < REQUEST_CODE_COOLDOWN
+        }) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "RATE_LIMITED" })),
+            )
+                .into_response();
+        }
         if codes.len() >= MAX_TEMP_CODES && !codes.contains_key(app_id) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -532,17 +575,33 @@ async fn post_request_token(
 }
 
 async fn ws_realtime(
-    ws: WebSocketUpgrade,
     State(shared): State<CompanionSharedState>,
     headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> Response {
     if !check_auth(&headers, &shared.config).await {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws(socket, shared, headers))
+    let Ok(permit) = shared.ws_permits.clone().try_acquire_owned() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "TOO_MANY_CONNECTIONS" })),
+        )
+            .into_response();
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(rej) => return rej.into_response(),
+    };
+    ws.on_upgrade(move |socket| handle_ws(socket, shared, headers, permit))
 }
 
-async fn handle_ws(mut socket: WebSocket, shared: CompanionSharedState, headers: HeaderMap) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    shared: CompanionSharedState,
+    headers: HeaderMap,
+    _ws_permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let initial = shared.store.get_state().await;
     let init_payload = json!({
         "event": "state-update",
@@ -666,6 +725,7 @@ mod tests {
             config: Arc::new(RwLock::new(cfg)),
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
         let app = build_router(shared, true);
         let home = app
@@ -732,6 +792,7 @@ mod tests {
                 app_id: "expired-app".to_string(),
                 app_name: "Expired".to_string(),
                 code: "0000".to_string(),
+                created_at: Instant::now() - Duration::from_secs(60),
                 expires_at: Instant::now() - Duration::from_secs(1),
             },
         );
@@ -743,6 +804,7 @@ mod tests {
             config: Arc::new(RwLock::new(cfg)),
             temp_codes: temp_codes.clone(),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
         let app = build_router(shared, true);
 
@@ -815,6 +877,7 @@ mod tests {
             config: Arc::new(RwLock::new(cfg)),
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
         let app = build_router(shared, true);
         let resp = app
@@ -855,6 +918,7 @@ mod tests {
             config: Arc::new(RwLock::new(cfg)),
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
         };
         let app = build_router(shared, true);
 
@@ -888,5 +952,184 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(crit.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn post_command_rejects_oversized_body_and_command_strings() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
+        let (auth_tx, _auth_rx) = mpsc::channel(4);
+        let mut cfg = AppConfig::default();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: "1".into(),
+                app_id: "app".into(),
+                app_name: "Test".into(),
+                token: "secret-tok".into(),
+            });
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+        };
+        let app = build_router(shared, true);
+
+        let big_payload = format!(
+            r#"{{"command":"play","data":"{}"}}"#,
+            "a".repeat(MAX_HTTP_BODY_BYTES + 1024)
+        );
+        let big_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(big_payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let long_cmd = format!(r#"{{"command":"{}"}}"#, "x".repeat(MAX_COMMAND_LEN + 1));
+        let cmd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(long_cmd))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cmd_resp.status(), StatusCode::BAD_REQUEST);
+
+        let long_vid = format!(
+            r#"{{"command":"changeVideo","data":{{"videoId":"{}"}}}}"#,
+            "v".repeat(MAX_ID_LEN + 1)
+        );
+        let vid_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(long_vid))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(vid_resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn request_code_rate_limits_rapid_repeat_for_same_app() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
+        let (auth_tx, _auth_rx) = mpsc::channel(4);
+        let mut cfg = AppConfig::default();
+        cfg.integrations.companion_server_auth_window_enabled = true;
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+        };
+        let app = build_router(shared, true);
+        let body = json!({
+            "appId": "rapid-app",
+            "appName": "Rapid",
+            "appVersion": "1.0.0"
+        })
+        .to_string();
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/requestcode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/requestcode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn ws_realtime_enforces_max_connections_limit() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
+        let (auth_tx, _auth_rx) = mpsc::channel(4);
+        let mut cfg = AppConfig::default();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: "1".into(),
+                app_id: "app".into(),
+                app_name: "Test".into(),
+                token: "secret-tok".into(),
+            });
+
+        let ws_permits = Arc::new(Semaphore::new(1));
+        let held = ws_permits.clone().try_acquire_owned().unwrap();
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits,
+        };
+        let app = build_router(shared, true);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/realtime")
+                    .header("Authorization", "secret-tok")
+                    .header("Connection", "upgrade")
+                    .header("Upgrade", "websocket")
+                    .header("Sec-WebSocket-Version", "13")
+                    .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(held);
     }
 }
