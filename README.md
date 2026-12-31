@@ -13,14 +13,14 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — **sin E
 
 Descarga la última versión desde [GitHub Releases](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest):
 
-- **`YoutubeMusicDesktop-Setup-4.0.4.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
-- **`ytmdesktop-4.0.4.exe`** — Ejecutable portable (sin instalación).
-- **`SHA256-4.0.4.txt`** — Sumas de verificación SHA-256 de los binarios.
+- **`YoutubeMusicDesktop-Setup-4.0.5.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
+- **`ytmdesktop-4.0.5.exe`** — Ejecutable portable (sin instalación).
+- **`SHA256-4.0.5.txt`** — Sumas de verificación SHA-256 de los binarios.
 
 Para verificar la integridad en PowerShell:
 
 ```powershell
-Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.4.exe -Algorithm SHA256
+Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.5.exe -Algorithm SHA256
 ```
 
 ---
@@ -38,6 +38,9 @@ Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.4.exe -Algorithm SHA256
 ---
 
 ## Novedades de la serie 4.0
+
+### Versión 4.0.5
+- **Controles de ventana en la esquina superior izquierda:** los botones de **Cerrar**, **Restaurar/Maximizar** y **Minimizar** se ubican en la esquina superior izquierda con el área de arrastre y la barra superior (normal y compacta) correctamente desplazadas a su derecha.
 
 ### Versión 4.0.4
 - **Corrección de reproducción de vídeo:** el verificador de streams de vídeo ahora valida más allá de 1.5 MB (`Range`), soporta sesión autenticada/refresco de `visitorData` y acepta formatos `1080p` y `WebM` (VP9/AV1) como respaldo. Además, `VideoPlayer` limita reconexiones y timeouts de `ffmpeg` (`10 s` red / `15 s` arranque) y muestra el error real en lugar de quedarse bloqueado en *"Cargando video..."*.
