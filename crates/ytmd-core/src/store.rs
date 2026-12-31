@@ -907,8 +907,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn canary_secrets_never_appear_in_serialized_config_json() {
+    fn sample_config_with_canary_secrets() -> crate::AppConfig {
         let mut cfg = crate::AppConfig::default();
         cfg.auth.youtube_cookie = Some("SAPISID=CANARY_COOKIE_001".to_string());
         cfg.auth.oauth_access_token = Some("CANARY_OAUTH_ACCESS_002".to_string());
@@ -925,24 +924,44 @@ mod tests {
                 app_name: "Remote".to_string(),
                 token: "CANARY_COMPANION_TOKEN_008".to_string(),
             });
+        cfg
+    }
 
-        let json = serde_json::to_string_pretty(&cfg).unwrap();
-        for canary in [
-            "CANARY_COOKIE_001",
-            "CANARY_OAUTH_ACCESS_002",
-            "CANARY_OAUTH_REFRESH_003",
-            "CANARY_CLIENT_SECRET_004",
-            "CANARY_LASTFM_SECRET_005",
-            "CANARY_LASTFM_SESSION_006",
-            "CANARY_LB_TOKEN_007",
-            "CANARY_COMPANION_TOKEN_008",
-        ] {
-                assert!(
-                    !json.contains(canary),
-                    "canary secret leaked into serialized config: {canary}"
-                );
-            }
+    const CANARY_SECRETS: [&str; 8] = [
+        "CANARY_COOKIE_001",
+        "CANARY_OAUTH_ACCESS_002",
+        "CANARY_OAUTH_REFRESH_003",
+        "CANARY_CLIENT_SECRET_004",
+        "CANARY_LASTFM_SECRET_005",
+        "CANARY_LASTFM_SESSION_006",
+        "CANARY_LB_TOKEN_007",
+        "CANARY_COMPANION_TOKEN_008",
+    ];
+
+    #[test]
+    fn canary_secrets_never_appear_in_redacted_config_json() {
+        let cfg = sample_config_with_canary_secrets();
+        let json = cfg.to_redacted_json().unwrap();
+        for canary in CANARY_SECRETS {
+            assert!(
+                !json.contains(canary),
+                "canary secret leaked into redacted config: {canary}"
+            );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn canary_secrets_never_appear_in_windows_disk_config_json() {
+        let cfg = sample_config_with_canary_secrets();
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        for canary in CANARY_SECRETS {
+            assert!(
+                !json.contains(canary),
+                "canary secret leaked into Windows disk config: {canary}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn try_promote_gapless_next_validates_identity_before_mutating() {

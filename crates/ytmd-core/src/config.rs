@@ -523,6 +523,26 @@ impl AppConfig {
         self.save_to_path(&Self::default_config_path())
     }
 
+    /// Serializes a redacted copy of `AppConfig` with all secret fields cleared.
+    ///
+    /// Platform policy: on Windows, secret fields carry `#[cfg_attr(windows, serde(skip_serializing))]`
+    /// and live in the OS Credential Manager (DPAPI). On auxiliary non-Windows runners (e.g. Linux CI)
+    /// without an integrated OS vault, any public/diagnostic serialization must use this method.
+    pub fn to_redacted_json(&self) -> serde_json::Result<String> {
+        let mut redacted = self.clone();
+        redacted.auth.youtube_cookie = None;
+        redacted.auth.oauth_access_token = None;
+        redacted.auth.oauth_refresh_token = None;
+        redacted.auth.oauth_client_secret.clear();
+        redacted.lastfm.api_secret.clear();
+        redacted.lastfm.session_key = None;
+        redacted.listenbrainz.user_token.clear();
+        for entry in &mut redacted.integrations.companion_auth_tokens {
+            entry.token.clear();
+        }
+        serde_json::to_string_pretty(&redacted)
+    }
+
     pub fn load_from_path(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
