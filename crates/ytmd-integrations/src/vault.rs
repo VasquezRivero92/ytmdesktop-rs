@@ -192,8 +192,10 @@ pub fn hydrate_config_secrets(cfg: &mut AppConfig) {
     }
 }
 
-/// Persists sensitive credentials in the OS Credential Manager and strips them from the disk copy of `AppConfig`.
-pub fn save_config_with_vault(cfg: &AppConfig) -> Result<()> {
+/// Synchronizes sensitive credentials into the OS Credential Manager without touching the disk config file.
+pub fn sync_vault_secrets(cfg: &AppConfig) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = cfg;
     #[cfg(windows)]
     for entry in &cfg.integrations.companion_auth_tokens {
         let key = format!("ytmdesktop-rs:remote:{}", entry.id);
@@ -222,5 +224,11 @@ pub fn save_config_with_vault(cfg: &AppConfig) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Persists sensitive credentials in the OS Credential Manager and strips them from the disk copy of `AppConfig`.
+pub fn save_config_with_vault(cfg: &AppConfig) -> Result<()> {
+    sync_vault_secrets(cfg)?;
     cfg.save()
 }

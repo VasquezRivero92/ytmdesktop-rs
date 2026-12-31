@@ -14,6 +14,7 @@ use ytmd_integrations::IntegrationManager;
 
 type VideoStreamCache = Arc<RwLock<Option<(String, String, String)>>>;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_controller(
     mut cmd_rx: PlayerCommandReceiver,
     cmd_tx: PlayerCommandSender,
@@ -21,6 +22,7 @@ pub async fn run_controller(
     innertube: InnerTubeClient,
     audio: AudioEngine,
     config: Arc<RwLock<AppConfig>>,
+    config_saver: crate::config_saver::ConfigSaver,
     mut integrations: IntegrationManager,
 ) {
     integrations.sync_with_config().await;
@@ -28,21 +30,26 @@ pub async fn run_controller(
     {
         let cfg_hook = config.clone();
         let store_hook = store.clone();
+        let saver_hook = config_saver.clone();
         innertube
             .set_token_refresh_hook(Arc::new(move |tokens| {
                 let cfg_hook = cfg_hook.clone();
                 let store_hook = store_hook.clone();
+                let saver_hook = saver_hook.clone();
                 tokio::spawn(async move {
-                    let mut cfg = cfg_hook.write().await;
-                    if !cfg.auth.has_oauth() {
-                        return;
-                    }
-                    cfg.auth.oauth_access_token = Some(tokens.access_token);
-                    if let Some(rt) = tokens.refresh_token.filter(|s| !s.trim().is_empty()) {
-                        cfg.auth.oauth_refresh_token = Some(rt);
-                    }
-                    cfg.auth.oauth_expires_at = Some(tokens.expires_at);
-                    if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
+                    let snapshot = {
+                        let mut cfg = cfg_hook.write().await;
+                        if !cfg.auth.has_oauth() {
+                            return;
+                        }
+                        cfg.auth.oauth_access_token = Some(tokens.access_token);
+                        if let Some(rt) = tokens.refresh_token.filter(|s| !s.trim().is_empty()) {
+                            cfg.auth.oauth_refresh_token = Some(rt);
+                        }
+                        cfg.auth.oauth_expires_at = Some(tokens.expires_at);
+                        cfg.clone()
+                    };
+                    if let Err(e) = saver_hook.save_now_with_vault(snapshot).await {
                         store_hook.emit(PlayerEvent::Error(format!(
                             "Error al guardar tokens OAuth renovados: {e}"
                         )));
@@ -51,8 +58,6 @@ pub async fn run_controller(
             }))
             .await;
     }
-
-    let config_saver = crate::config_saver::ConfigSaver::spawn_default(store.clone());
 
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     let mut last_finished_handled = false;
@@ -157,11 +162,18 @@ pub async fn run_controller(
                         store.set_track_state(VideoState::Paused).await;
                         let pos = audio.status().position_secs;
                         if pos > 0.0 {
-                            let mut cfg = config.write().await;
-                            cfg.state.last_position_secs = pos;
-                            last_saved_pos_secs = pos;
-                            if let Err(e) = cfg.save() {
-                                store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
+                            let snapshot = {
+                                let mut cfg = config.write().await;
+                                if cfg.private_listening {
+                                    None
+                                } else {
+                                    cfg.state.last_position_secs = pos;
+                                    last_saved_pos_secs = pos;
+                                    Some(cfg.clone())
+                                }
+                            };
+                            if let Some(snap) = snapshot {
+                                config_saver.schedule_save(snap);
                             }
                         }
                     }
@@ -633,7 +645,9 @@ pub async fn run_controller(
                         audio.set_speed(clamped);
                         let mut cfg = config.write().await;
                         cfg.playback.speed = clamped;
-                        if let Err(e) = cfg.save() {
+                        let snapshot = cfg.clone();
+                        drop(cfg);
+                        if let Err(e) = config_saver.save_now(snapshot).await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -652,10 +666,13 @@ pub async fn run_controller(
                     }
                     PlayerCommand::SetOutputDevice(dev) => {
                         audio.set_output_device(dev.clone());
-                        let mut cfg = config.write().await;
-                        cfg.switch_device(dev);
-                        audio.set_equalizer(cfg.equalizer.enabled, cfg.equalizer.bands_db);
-                        if let Err(e) = cfg.save() {
+                        let snapshot = {
+                            let mut cfg = config.write().await;
+                            cfg.switch_device(dev);
+                            audio.set_equalizer(cfg.equalizer.enabled, cfg.equalizer.bands_db);
+                            cfg.clone()
+                        };
+                        if let Err(e) = config_saver.save_now(snapshot).await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -761,15 +778,16 @@ pub async fn run_controller(
                         video_id,
                         offset_ms,
                     } => {
-                        let mut cfg = config.write().await;
-                        if offset_ms == 0 {
-                            cfg.lyrics.per_song_offsets_ms.remove(&video_id);
-                        } else {
-                            cfg.lyrics.per_song_offsets_ms.insert(video_id, offset_ms);
-                        }
-                        if let Err(e) = cfg.save() {
-                            store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
-                        }
+                        let snapshot = {
+                            let mut cfg = config.write().await;
+                            if offset_ms == 0 {
+                                cfg.lyrics.per_song_offsets_ms.remove(&video_id);
+                            } else {
+                                cfg.lyrics.per_song_offsets_ms.insert(video_id, offset_ms);
+                            }
+                            cfg.clone()
+                        };
+                        config_saver.schedule_save(snapshot);
                     }
                 }
             }

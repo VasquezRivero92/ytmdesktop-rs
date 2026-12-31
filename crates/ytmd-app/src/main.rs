@@ -166,6 +166,11 @@ fn main() -> Result<()> {
     let ctrl_cmd_tx = cmd_tx.clone();
     let ctrl_store = store.clone();
     let ctrl_cfg = config.clone();
+    let config_saver = {
+        let _guard = rt.enter();
+        config_saver::ConfigSaver::spawn_default(store.clone())
+    };
+    let ctrl_saver = config_saver.clone();
     rt.spawn(async move {
         controller::run_controller(
             cmd_rx,
@@ -174,6 +179,7 @@ fn main() -> Result<()> {
             innertube,
             audio,
             ctrl_cfg,
+            ctrl_saver,
             integrations,
         )
         .await;
@@ -224,6 +230,7 @@ fn main() -> Result<()> {
         ..Default::default()
     };
 
+    let ui_rt_handle = rt_handle.clone();
     eframe::run_native(
         "Youtube Music Desktop",
         native_options,
@@ -231,7 +238,7 @@ fn main() -> Result<()> {
             let hwnd = extract_hwnd(cc);
             Ok(Box::new(YtmdApp::new(
                 &cc.egui_ctx,
-                rt_handle,
+                ui_rt_handle,
                 cmd_tx,
                 config,
                 initial_config,
@@ -243,13 +250,21 @@ fn main() -> Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
-    let mut final_cfg = final_config.blocking_write();
     let status = final_audio.status();
-    if !final_cfg.private_listening && status.has_track && !status.is_finished {
-        final_cfg.state.last_position_secs = status.position_secs;
+    let final_snapshot = {
+        let mut final_cfg = final_config.blocking_write();
+        if !final_cfg.private_listening && status.has_track && !status.is_finished {
+            final_cfg.state.last_position_secs = status.position_secs;
+        }
+        final_cfg.clone()
+    };
+    if let Err(e) = config_saver.flush_blocking(
+        &rt_handle,
+        Some(final_snapshot),
+        std::time::Duration::from_secs(5),
+    ) {
+        tracing::warn!(error = %e, "Failed to flush config on shutdown");
     }
-    final_cfg.save()?;
-    drop(final_cfg);
     let _ = final_audio.shutdown();
     updates::install_if_requested()?;
 
