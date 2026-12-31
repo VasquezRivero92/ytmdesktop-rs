@@ -68,19 +68,19 @@ impl IntegrationManager {
             ));
         }
 
-        // Discord Rich Presence
+        // Discord Rich Presence (suppressed during private listening)
         if let Some(old) = self.discord.take() {
             old.stop();
         }
-        if cfg.integrations.discord_presence_enabled {
+        if !cfg.private_listening && cfg.integrations.discord_presence_enabled {
             self.discord = Some(DiscordPresenceHandle::start(self.store.clone()));
         }
 
-        // Last.fm
+        // Last.fm (suppressed during private listening)
         if let Some(old) = self.lastfm.take() {
             old.stop();
         }
-        if cfg.integrations.lastfm_enabled {
+        if !cfg.private_listening && cfg.integrations.lastfm_enabled {
             if let Some(ref session_key) = cfg.lastfm.session_key {
                 if !cfg.lastfm.api_key.trim().is_empty()
                     && !cfg.lastfm.api_secret.trim().is_empty()
@@ -96,11 +96,14 @@ impl IntegrationManager {
                 }
             }
         }
-        // ListenBrainz
+        // ListenBrainz (suppressed during private listening)
         if let Some(old) = self.listenbrainz.take() {
             old.stop();
         }
-        if cfg.listenbrainz.enabled && !cfg.listenbrainz.user_token.trim().is_empty() {
+        if !cfg.private_listening
+            && cfg.listenbrainz.enabled
+            && !cfg.listenbrainz.user_token.trim().is_empty()
+        {
             self.listenbrainz = Some(ListenBrainzHandle::start(
                 cfg.listenbrainz.server_url,
                 cfg.listenbrainz.user_token,
@@ -204,5 +207,28 @@ mod url_tests {
         assert!(validate_http_url("javascript:alert(1)").is_err());
         assert!(validate_http_url("https://example.com/\" & calc.exe").is_err());
         assert!(validate_http_url("https://example.com/\ncalc").is_err());
+    }
+
+    #[test]
+    fn private_listening_suppresses_external_integrations() {
+        let mut cfg = AppConfig {
+            private_listening: true,
+            ..Default::default()
+        };
+        cfg.integrations.discord_presence_enabled = true;
+        cfg.integrations.lastfm_enabled = true;
+        cfg.listenbrainz.enabled = true;
+        cfg.listenbrainz.user_token = "lb-tok".to_string();
+
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
+        let (auth_tx, _auth_rx) = tokio::sync::mpsc::channel(4);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut mgr = IntegrationManager::new(store, cmd_tx, auth_tx, Arc::new(RwLock::new(cfg)));
+        rt.block_on(mgr.sync_with_config());
+        assert!(mgr.discord.is_none());
+        assert!(mgr.lastfm.is_none());
+        assert!(mgr.listenbrainz.is_none());
+        mgr.shutdown();
     }
 }

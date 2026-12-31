@@ -31,15 +31,20 @@ pub async fn run_controller(
         let cfg_hook = config.clone();
         let store_hook = store.clone();
         let saver_hook = config_saver.clone();
+        let innertube_hook = innertube.clone();
         innertube
-            .set_token_refresh_hook(Arc::new(move |tokens| {
+            .set_token_refresh_hook(Arc::new(move |epoch, tokens| {
                 let cfg_hook = cfg_hook.clone();
                 let store_hook = store_hook.clone();
                 let saver_hook = saver_hook.clone();
+                let innertube_hook = innertube_hook.clone();
                 tokio::spawn(async move {
+                    if innertube_hook.auth_epoch() != epoch {
+                        return;
+                    }
                     let snapshot = {
                         let mut cfg = cfg_hook.write().await;
-                        if !cfg.auth.has_oauth() {
+                        if innertube_hook.auth_epoch() != epoch || !cfg.auth.has_oauth() {
                             return;
                         }
                         cfg.auth.oauth_access_token = Some(tokens.access_token);
@@ -49,6 +54,9 @@ pub async fn run_controller(
                         cfg.auth.oauth_expires_at = Some(tokens.expires_at);
                         cfg.clone()
                     };
+                    if innertube_hook.auth_epoch() != epoch {
+                        return;
+                    }
                     if let Err(e) = saver_hook.save_now_with_vault(snapshot).await {
                         store_hook.emit(PlayerEvent::Error(format!(
                             "Error al guardar tokens OAuth renovados: {e}"
@@ -560,12 +568,15 @@ pub async fn run_controller(
                     }
                     PlayerCommand::Logout => {
                         innertube.clear_auth().await;
-                        let mut cfg = config.write().await;
-                        cfg.auth.youtube_cookie = None;
-                        cfg.auth.oauth_access_token = None;
-                        cfg.auth.oauth_refresh_token = None;
-                        cfg.auth.oauth_expires_at = None;
-                        if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
+                        let snapshot = {
+                            let mut cfg = config.write().await;
+                            cfg.auth.youtube_cookie = None;
+                            cfg.auth.oauth_access_token = None;
+                            cfg.auth.oauth_refresh_token = None;
+                            cfg.auth.oauth_expires_at = None;
+                            cfg.clone()
+                        };
+                        if let Err(e) = config_saver.save_now_with_vault(snapshot).await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -610,24 +621,28 @@ pub async fn run_controller(
                         innertube.set_cookie(cookie).await;
                     }
                     PlayerCommand::ApplyPreferences(mut cfg) => {
-                        let mut shared = config.write().await;
-                        cfg.state = shared.state.clone();
-                        cfg.integrations
-                            .companion_auth_tokens
-                            .clone_from(&shared.integrations.companion_auth_tokens);
-                        if cfg.playback.crossfade_secs > 0.05 || cfg.smart_mix {
-                            audio.clear_gapless_next();
-                        }
-                        if !cfg.smart_mix || cfg.beats()!=shared.beats() || !shared.smart_mix {
-                            adaptive_fade = None;
-                            audio.set_crossfade_secs(cfg.playback.crossfade_secs);
-                        }
-                        if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
+                        let (snapshot, privacy_changed) = {
+                            let mut shared = config.write().await;
+                            merge_preferences_preserving_live_auth(&mut cfg, &shared);
+                            let privacy_changed = cfg.private_listening != shared.private_listening;
+                            if cfg.playback.crossfade_secs > 0.05 || cfg.smart_mix {
+                                audio.clear_gapless_next();
+                            }
+                            if !cfg.smart_mix || cfg.beats()!=shared.beats() || !shared.smart_mix {
+                                adaptive_fade = None;
+                                audio.set_crossfade_secs(cfg.playback.crossfade_secs);
+                            }
+                            *shared = *cfg;
+                            (shared.clone(), privacy_changed)
+                        };
+                        if let Err(e) = config_saver.save_now_with_vault(snapshot).await {
                             store.emit(PlayerEvent::Error(format!(
                                 "No se guardaron los ajustes: {e}"
                             )));
                         }
-                        *shared = *cfg;
+                        if privacy_changed {
+                            integrations.sync_with_config().await;
+                        }
                     }
                     PlayerCommand::ReloadConfig => {
                         let cfg_snap = config.read().await.clone();
@@ -1650,6 +1665,28 @@ fn spawn_next_prefetch_and_gapless(
     });
 }
 
+fn merge_preferences_preserving_live_auth(target: &mut AppConfig, live: &AppConfig) {
+    target.state = live.state.clone();
+    target
+        .integrations
+        .companion_auth_tokens
+        .clone_from(&live.integrations.companion_auth_tokens);
+    // Never let a stale UI snapshot overwrite live refreshed tokens or resurrect logged-out creds.
+    target
+        .auth
+        .youtube_cookie
+        .clone_from(&live.auth.youtube_cookie);
+    target
+        .auth
+        .oauth_access_token
+        .clone_from(&live.auth.oauth_access_token);
+    target
+        .auth
+        .oauth_refresh_token
+        .clone_from(&live.auth.oauth_refresh_token);
+    target.auth.oauth_expires_at = live.auth.oauth_expires_at;
+}
+
 #[derive(Default)]
 struct StreamRecoveryBudget {
     track_gen: u64,
@@ -1702,5 +1739,27 @@ mod tests {
         // New track generation resets the budget.
         budget.reset_for_new_track();
         assert!(budget.try_consume(t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn apply_preferences_preserves_live_oauth_and_cleared_logout_state() {
+        let mut live = AppConfig::default();
+        live.auth.oauth_access_token = Some("live_fresh_token".to_string());
+        live.auth.oauth_refresh_token = Some("live_rt".to_string());
+        live.auth.oauth_expires_at = Some(999_999);
+        live.auth.youtube_cookie = None;
+
+        let mut ui_snapshot = AppConfig::default();
+        ui_snapshot.auth.oauth_access_token = Some("stale_ui_token".to_string());
+        ui_snapshot.auth.youtube_cookie = Some("stale_cookie_should_not_resurrect".to_string());
+        ui_snapshot.private_listening = true;
+
+        merge_preferences_preserving_live_auth(&mut ui_snapshot, &live);
+        assert_eq!(
+            ui_snapshot.auth.oauth_access_token.as_deref(),
+            Some("live_fresh_token")
+        );
+        assert_eq!(ui_snapshot.auth.youtube_cookie, None);
+        assert!(ui_snapshot.private_listening);
     }
 }

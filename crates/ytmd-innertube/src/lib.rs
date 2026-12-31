@@ -38,7 +38,7 @@ const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const VIEW_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
 const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
 
-pub type TokenRefreshHook = Arc<dyn Fn(OAuthTokens) + Send + Sync>;
+pub type TokenRefreshHook = Arc<dyn Fn(u64, OAuthTokens) + Send + Sync>;
 type CachedShelves = Arc<RwLock<Option<(Vec<ShelfSection>, Instant)>>>;
 
 #[derive(Debug, thiserror::Error)]
@@ -194,6 +194,10 @@ impl InnerTubeClient {
         &self.http
     }
 
+    pub fn auth_epoch(&self) -> u64 {
+        self.auth_epoch.load(Ordering::Acquire)
+    }
+
     pub async fn set_cookie(&self, cookie: Option<String>) {
         self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         *self.cookie.write().await = cookie;
@@ -277,7 +281,7 @@ impl InnerTubeClient {
         }
 
         if let Some(hook) = self.on_tokens_refreshed.read().await.as_ref().cloned() {
-            hook(refreshed.clone());
+            hook(epoch, refreshed.clone());
         }
 
         Ok(Some((refreshed.access_token.clone(), Some(refreshed))))
@@ -1564,7 +1568,8 @@ mod prefetch_tests {
         let hook_calls = Arc::new(AtomicU64::new(0));
         let hook_calls_c = hook_calls.clone();
         client
-            .set_token_refresh_hook(Arc::new(move |tokens| {
+            .set_token_refresh_hook(Arc::new(move |epoch, tokens| {
+                assert_eq!(epoch, 1);
                 assert_eq!(tokens.access_token, "fresh_tok_1");
                 assert_eq!(tokens.refresh_token.as_deref(), Some("rt_keep"));
                 hook_calls_c.fetch_add(1, Ordering::AcqRel);
@@ -1742,5 +1747,79 @@ mod prefetch_tests {
             err_json.downcast_ref::<ApiError>(),
             Some(ApiError::InvalidJson { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_hook_receives_epoch_and_skips_after_account_switch() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (req_seen_tx, req_seen_rx) = tokio::sync::oneshot::channel::<()>();
+        let (allow_resp_tx, allow_resp_rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let _ = req_seen_tx.send(());
+            let _ = allow_resp_rx.await;
+            let body =
+                r#"{"access_token":"old_account_fresh","expires_in":3600,"token_type":"Bearer"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let client = InnerTubeClient::new(None)
+            .unwrap()
+            .with_oauth_token_url(format!("http://{addr}/token"));
+        let hook_calls = Arc::new(AtomicU64::new(0));
+        let hook_calls_c = hook_calls.clone();
+        client
+            .set_token_refresh_hook(Arc::new(move |_epoch, _tokens| {
+                hook_calls_c.fetch_add(1, Ordering::AcqRel);
+            }))
+            .await;
+
+        client
+            .set_oauth_state(Some(OAuthState {
+                client_id: "acct_a".into(),
+                client_secret: String::new(),
+                tokens: OAuthTokens {
+                    access_token: "stale_a".into(),
+                    refresh_token: Some("rt_a".into()),
+                    expires_at: now_unix_secs() - 10,
+                },
+            }))
+            .await;
+        let epoch_a = client.auth_epoch();
+
+        let client_bg = client.clone();
+        let refresh_task = tokio::spawn(async move { client_bg.get_valid_access_token().await });
+        req_seen_rx.await.unwrap();
+
+        // Account switches from A to B while A's refresh is in flight.
+        client
+            .set_oauth_state(Some(OAuthState {
+                client_id: "acct_b".into(),
+                client_secret: String::new(),
+                tokens: OAuthTokens {
+                    access_token: "active_b".into(),
+                    refresh_token: Some("rt_b".into()),
+                    expires_at: now_unix_secs() + 3600,
+                },
+            }))
+            .await;
+        assert!(client.auth_epoch() > epoch_a);
+
+        let _ = allow_resp_tx.send(());
+        let res = refresh_task.await.unwrap().unwrap();
+        assert!(res.is_none());
+        assert_eq!(hook_calls.load(Ordering::Acquire), 0);
+        let (tok, _) = client.get_valid_access_token().await.unwrap().unwrap();
+        assert_eq!(tok, "active_b");
     }
 }
