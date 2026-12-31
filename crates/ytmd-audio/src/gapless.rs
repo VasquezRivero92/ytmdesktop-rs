@@ -1,31 +1,86 @@
 use crate::decoder::{DecodeControl, PcmStreamSource};
-use crossbeam_channel::Sender;
+use crossbeam_channel::{self as channel, Receiver, Sender};
 use rodio::Source;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub struct GaplessQueued {
+    pub generation: u64,
     pub video_id: String,
     pub source: PcmStreamSource,
     pub control: Arc<DecodeControl>,
 }
 
 pub struct GaplessTransition {
+    pub generation: u64,
     pub video_id: String,
     pub control: Arc<DecodeControl>,
+}
+
+/// Lock-free single-item slot for staging the next compatible PCM stream.
+/// Never blocks or fails due to mutex contention in the audio callback.
+#[derive(Clone)]
+pub struct GaplessSlot {
+    tx: Sender<GaplessQueued>,
+    rx: Receiver<GaplessQueued>,
+}
+
+impl Default for GaplessSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GaplessSlot {
+    pub fn new() -> Self {
+        let (tx, rx) = channel::bounded(1);
+        Self { tx, rx }
+    }
+
+    /// Stages a new next track, cancelling any previously staged track.
+    pub fn stage(&self, queued: GaplessQueued) {
+        self.clear();
+        if let Err(err) = self.tx.try_send(queued) {
+            err.into_inner().control.cancel();
+        }
+    }
+
+    /// Clears and cancels any staged next track.
+    pub fn clear(&self) {
+        while let Ok(old) = self.rx.try_recv() {
+            old.control.cancel();
+        }
+    }
+
+    pub fn has_staged(&self) -> bool {
+        !self.rx.is_empty()
+    }
+
+    fn try_take_compatible(&self, rate: u32, channels: u16) -> Option<GaplessQueued> {
+        let queued = self.rx.try_recv().ok()?;
+        if queued.source.rate_hz() == rate && queued.source.channel_count() == channels {
+            Some(queued)
+        } else {
+            // Incompatible format: put back for caller/fallback or cancel if slot was refilled.
+            if let Err(err) = self.tx.try_send(queued) {
+                err.into_inner().control.cancel();
+            }
+            None
+        }
+    }
 }
 
 /// Chains compatible PCM streams back-to-back with zero inserted silence frames.
 pub struct GaplessChainSource {
     current: PcmStreamSource,
-    next_slot: Arc<Mutex<Option<GaplessQueued>>>,
+    next_slot: GaplessSlot,
     transition_tx: Option<Sender<GaplessTransition>>,
 }
 
 impl GaplessChainSource {
     pub fn new(
         current: PcmStreamSource,
-        next_slot: Arc<Mutex<Option<GaplessQueued>>>,
+        next_slot: GaplessSlot,
         transition_tx: Option<Sender<GaplessTransition>>,
     ) -> Self {
         Self {
@@ -36,21 +91,16 @@ impl GaplessChainSource {
     }
 
     fn try_advance_next(&mut self) -> bool {
-        let Ok(mut guard) = self.next_slot.try_lock() else {
+        let Some(queued) = self
+            .next_slot
+            .try_take_compatible(self.current.rate_hz(), self.current.channel_count())
+        else {
             return false;
         };
-        let Some(queued) = guard.as_ref() else {
-            return false;
-        };
-        if queued.source.rate_hz() != self.current.rate_hz()
-            || queued.source.channel_count() != self.current.channel_count()
-        {
-            return false;
-        }
-        let queued = guard.take().expect("checked above");
         self.current = queued.source;
         if let Some(ref tx) = self.transition_tx {
             let _ = tx.try_send(GaplessTransition {
+                generation: queued.generation,
                 video_id: queued.video_id,
                 control: queued.control,
             });
@@ -95,7 +145,8 @@ impl Source for GaplessChainSource {
 mod tests {
     use super::*;
     use crate::ring_buffer::pcm_ring_buffer;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     fn make_test_source(
         samples: &[f32],
@@ -142,11 +193,13 @@ mod tests {
             let (src_b, ctrl_b) = make_test_source(&b_samples, rate, channels);
 
             let (tx, rx) = crossbeam_channel::bounded(4);
-            let next_slot = Arc::new(Mutex::new(Some(GaplessQueued {
+            let next_slot = GaplessSlot::new();
+            next_slot.stage(GaplessQueued {
+                generation: 7,
                 video_id: "track_b".to_string(),
                 source: src_b,
                 control: ctrl_b,
-            })));
+            });
 
             let chain = GaplessChainSource::new(src_a, next_slot, Some(tx));
             let output: Vec<f32> = chain.collect();
@@ -160,6 +213,7 @@ mod tests {
                 );
             }
             let transition = rx.try_recv().expect("expected gapless transition event");
+            assert_eq!(transition.generation, 7);
             assert_eq!(transition.video_id, "track_b");
         }
     }
@@ -171,15 +225,47 @@ mod tests {
         let (src_a, _) = make_test_source(&a_samples, 44_100, 2);
         let (src_b, ctrl_b) = make_test_source(&b_samples, 48_000, 2);
 
-        let next_slot = Arc::new(Mutex::new(Some(GaplessQueued {
+        let next_slot = GaplessSlot::new();
+        next_slot.stage(GaplessQueued {
+            generation: 1,
             video_id: "track_b".to_string(),
             source: src_b,
             control: ctrl_b,
-        })));
+        });
 
         let chain = GaplessChainSource::new(src_a, next_slot.clone(), None);
         let output: Vec<f32> = chain.collect();
         assert_eq!(output.len(), 64);
-        assert!(next_slot.lock().unwrap().is_some());
+        assert!(next_slot.has_staged());
+        next_slot.clear();
+        assert!(!next_slot.has_staged());
+    }
+
+    #[test]
+    fn gapless_slot_clear_and_replace_cancel_staged_decoders() {
+        let (src_b, ctrl_b) = make_test_source(&[0.1_f32; 16], 48_000, 2);
+        let (src_c, ctrl_c) = make_test_source(&[0.2_f32; 16], 48_000, 2);
+
+        let slot = GaplessSlot::new();
+        slot.stage(GaplessQueued {
+            generation: 1,
+            video_id: "b".to_string(),
+            source: src_b,
+            control: ctrl_b.clone(),
+        });
+        assert!(!ctrl_b.cancel.load(Ordering::Acquire));
+
+        slot.stage(GaplessQueued {
+            generation: 2,
+            video_id: "c".to_string(),
+            source: src_c,
+            control: ctrl_c.clone(),
+        });
+        assert!(ctrl_b.cancel.load(Ordering::Acquire));
+        assert!(!ctrl_c.cancel.load(Ordering::Acquire));
+
+        slot.clear();
+        assert!(ctrl_c.cancel.load(Ordering::Acquire));
+        assert!(!slot.has_staged());
     }
 }

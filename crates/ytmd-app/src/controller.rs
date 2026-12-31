@@ -263,12 +263,15 @@ pub async fn run_controller(
                         });
                     }
                     PlayerCommand::SetRepeatMode(mode) => {
+                        audio.clear_gapless_next();
                         store.set_repeat_mode(mode).await;
                     }
                     PlayerCommand::CycleRepeat => {
+                        audio.clear_gapless_next();
                         store.cycle_repeat_mode().await;
                     }
                     PlayerCommand::ToggleShuffle => {
+                        audio.clear_gapless_next();
                         store.toggle_shuffle().await;
                     }
                     PlayerCommand::PlayVideo {
@@ -354,6 +357,7 @@ pub async fn run_controller(
                         playlist_id,
                         index,
                     } => {
+                        audio.clear_gapless_next();
                         let innertube = innertube.clone();
                         let store = store.clone();
                         tokio::spawn(async move {
@@ -374,12 +378,14 @@ pub async fn run_controller(
                         });
                     }
                     PlayerCommand::QueueRemove(idx) => {
+                        audio.clear_gapless_next();
                         store.remove_from_queue(idx).await;
                     }
                     PlayerCommand::QueueMove {
                         from_index,
                         to_index,
                     } => {
+                        audio.clear_gapless_next();
                         store.move_in_queue(from_index, to_index).await;
                     }
                     PlayerCommand::ToggleLike => {
@@ -595,6 +601,9 @@ pub async fn run_controller(
                         cfg.integrations
                             .companion_auth_tokens
                             .clone_from(&shared.integrations.companion_auth_tokens);
+                        if cfg.playback.crossfade_secs > 0.05 || cfg.smart_mix {
+                            audio.clear_gapless_next();
+                        }
                         if !cfg.smart_mix || cfg.beats()!=shared.beats() || !shared.smart_mix {
                             adaptive_fade = None;
                             audio.set_crossfade_secs(cfg.playback.crossfade_secs);
@@ -663,6 +672,7 @@ pub async fn run_controller(
                         store.emit(PlayerEvent::SleepTimerRemaining(rem));
                     }
                     PlayerCommand::SetAbRepeat { a_secs, b_secs } => {
+                        audio.clear_gapless_next();
                         ab_repeat = AbRepeat { a_secs, b_secs };
                     }
                     PlayerCommand::LoadDownloads => {
@@ -811,6 +821,81 @@ pub async fn run_controller(
                 if pending.is_some() {
                     continue;
                 }
+
+                // Promote gapless transitions before checking audio_st.is_finished to avoid double-Next.
+                let mut promoted_gapless = false;
+                while let Some(ev) = audio.take_gapless_transition() {
+                    if let Some(next_idx) = store.next_index(false).await {
+                        if let Some(item) = store.select_queue_index(next_idx).await {
+                            if item.video_id == ev.video_id {
+                                let playlist_id = store.get_state().await.playlist_id;
+                                let details = VideoDetails {
+                                    id: item.video_id.clone(),
+                                    title: item.title.clone(),
+                                    author: item.author.clone(),
+                                    album: item.album.clone(),
+                                    album_id: item.album_id.clone(),
+                                    channel_id: item.channel_id.clone().unwrap_or_default(),
+                                    duration_seconds: item.duration_seconds,
+                                    thumbnails: item.thumbnails.clone(),
+                                    video_type: VideoType::MusicAudio,
+                                    like_status: LikeStatus::Unknown,
+                                    is_live: false,
+                                };
+                                store.set_track(details.clone(), playlist_id).await;
+                                store.set_progress(0.0).await;
+                                store.set_track_state(VideoState::Playing).await;
+                                *active_sponsor_segments.write().await = Vec::new();
+                                last_finished_handled = false;
+                                last_reported_pos = 0.0;
+                                last_saved_pos_secs = 0.0;
+                                ab_repeat = AbRepeat::default();
+                                last_sponsor_skip_end = -1.0;
+                                adaptive_fade = None;
+                                last_recovered_video_id = None;
+                                promoted_gapless = true;
+
+                                let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch, crossfade_secs, smart_mix_cfg) = {
+                                    let cfg = config.read().await;
+                                    (
+                                        cfg.downloads_dir_path(),
+                                        cfg.lyrics.use_lrclib,
+                                        cfg.playback.sponsorblock_enabled,
+                                        cfg.playback.gapless_prefetch,
+                                        cfg.playback.crossfade_secs,
+                                        cfg.smart_mix,
+                                    )
+                                };
+                                spawn_track_enrichment(
+                                    innertube.clone(),
+                                    store.clone(),
+                                    active_sponsor_segments.clone(),
+                                    details.id.clone(),
+                                    details.title.clone(),
+                                    details.author.clone(),
+                                    details.album.clone(),
+                                    details.duration_seconds,
+                                    use_sponsorblock,
+                                    use_lrclib,
+                                );
+                                if use_prefetch {
+                                    spawn_next_prefetch_and_gapless(
+                                        innertube.clone(),
+                                        store.clone(),
+                                        audio.clone(),
+                                        details.id.clone(),
+                                        downloads_dir,
+                                        crossfade_secs <= 0.05 && !smart_mix_cfg,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if promoted_gapless {
+                    continue;
+                }
+
                 if let Some(err) = audio_st.last_error {
                     let is_expired_stream = audio_st.last_error_kind
                         == Some(ytmd_audio::AudioErrorKind::StreamExpired)
@@ -1084,17 +1169,19 @@ async fn play_video_internal(
     store.emit(PlayerEvent::SponsorSegmentsLoaded(Vec::new()));
     store.emit(PlayerEvent::SyncedLyricsAvailable(None));
 
-    let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch) = {
+    let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch, crossfade_secs, smart_mix_cfg) = {
         let cfg = config.read().await;
         (
             cfg.downloads_dir_path(),
             cfg.lyrics.use_lrclib,
             cfg.playback.sponsorblock_enabled,
             cfg.playback.gapless_prefetch,
+            cfg.playback.crossfade_secs,
+            cfg.smart_mix,
         )
     };
 
-    let dm = DownloadManager::new(downloads_dir);
+    let dm = DownloadManager::new(downloads_dir.clone());
     let id = video_id.to_owned();
     let offline_track =
         tokio::task::spawn_blocking(move || dm.list().into_iter().find(|t| t.video_id == id))
@@ -1305,59 +1392,18 @@ async fn play_video_internal(
         );
     }
 
-    // Background task 1: SponsorBlock skip segments
-    if use_sponsorblock {
-        let http = innertube.http_client().clone();
-        let vid = video_id.to_string();
-        let seg_store = active_sponsor_segments.clone();
-        let st_store = store.clone();
-        tokio::spawn(async move {
-            let segs = sponsorblock::fetch_sponsor_segments(&http, &vid).await;
-            let cur_id = st_store
-                .get_state()
-                .await
-                .video_details
-                .map(|v| v.id)
-                .unwrap_or_default();
-            if cur_id == vid {
-                *seg_store.write().await = segs.clone();
-                st_store.emit(PlayerEvent::SponsorSegmentsLoaded(segs));
-            }
-        });
-    }
-
-    // Background task 2: LRCLib synced karaoke lyrics
-    if use_lrclib {
-        let http = innertube.http_client().clone();
-        let vid = video_id.to_string();
-        let t_title = title.clone();
-        let t_author = author.clone();
-        let t_album = album.clone();
-        let t_dur = duration_seconds;
-        let st_store = store.clone();
-        tokio::spawn(async move {
-            if let Some(synced) = lyrics_client::fetch_lrclib_lyrics(
-                &http,
-                &vid,
-                &t_title,
-                &t_author,
-                t_album.as_deref(),
-                t_dur,
-            )
-            .await
-            {
-                let cur_id = st_store
-                    .get_state()
-                    .await
-                    .video_details
-                    .map(|v| v.id)
-                    .unwrap_or_default();
-                if cur_id == vid {
-                    st_store.emit(PlayerEvent::SyncedLyricsAvailable(Some(synced)));
-                }
-            }
-        });
-    }
+    spawn_track_enrichment(
+        innertube.clone(),
+        store.clone(),
+        active_sponsor_segments.clone(),
+        video_id.to_string(),
+        title.clone(),
+        author.clone(),
+        album.clone(),
+        duration_seconds,
+        use_sponsorblock,
+        use_lrclib,
+    );
 
     // Fetch watch queue, likeStatus & InnerTube fallback lyrics in background
     let (innertube, store, audio, vid) = (
@@ -1424,48 +1470,163 @@ async fn play_video_internal(
             }
         }
 
-        // Background task 3: Prefetch next track in queue for instant skip / gapless
+        // Background task 3: Prefetch & gapless stage next track in queue
         if use_prefetch {
-            if let Some(next_idx) = store.next_index(false).await {
-                if let Some(next_item) = store
-                    .get_state()
-                    .await
-                    .queue
-                    .and_then(|q| q.items.get(next_idx).cloned())
-                {
-                    if next_item.video_id != video_id {
-                        let it = innertube.clone();
-                        let audio_pf = audio.clone();
-                        let next_vid = next_item.video_id;
-                        let current_id = video_id.to_owned();
-                        tokio::spawn(async move {
-                            if let Ok(stream) = it.resolve_audio_stream(&next_vid).await {
-                                let state = store.get_state().await;
-                                if state.track_state == VideoState::Unknown
-                                    || store.next_index(false).await != Some(next_idx)
-                                    || state.video_details.is_none_or(|v| v.id != current_id)
-                                    || state
-                                        .queue
-                                        .as_ref()
-                                        .and_then(|q| q.items.get(next_idx))
-                                        .is_none_or(|v| v.video_id != next_vid)
-                                {
-                                    return;
-                                }
-                                it.remember_next(next_vid.clone(), stream.clone()).await;
-                                audio_pf.prefetch(
-                                    next_vid,
-                                    stream.url,
-                                    stream.mime_type,
-                                    stream.user_agent,
-                                    stream.content_length,
-                                );
-                            }
-                        });
-                    }
-                }
-            }
+            spawn_next_prefetch_and_gapless(
+                innertube.clone(),
+                store.clone(),
+                audio.clone(),
+                video_id.to_owned(),
+                downloads_dir,
+                crossfade_secs <= 0.05 && !smart_mix_cfg,
+            );
         }
     });
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_track_enrichment(
+    innertube: InnerTubeClient,
+    store: PlayerStateStore,
+    active_sponsor_segments: Arc<RwLock<Vec<SponsorSegment>>>,
+    vid: String,
+    title: String,
+    author: String,
+    album: Option<String>,
+    duration_seconds: u64,
+    use_sponsorblock: bool,
+    use_lrclib: bool,
+) {
+    if use_sponsorblock {
+        let http = innertube.http_client().clone();
+        let vid_sb = vid.clone();
+        let seg_store = active_sponsor_segments;
+        let st_store = store.clone();
+        tokio::spawn(async move {
+            let segs = sponsorblock::fetch_sponsor_segments(&http, &vid_sb).await;
+            let cur_id = st_store
+                .get_state()
+                .await
+                .video_details
+                .map(|v| v.id)
+                .unwrap_or_default();
+            if cur_id == vid_sb {
+                *seg_store.write().await = segs.clone();
+                st_store.emit(PlayerEvent::SponsorSegmentsLoaded(segs));
+            }
+        });
+    }
+
+    if use_lrclib {
+        let http = innertube.http_client().clone();
+        let st_store = store;
+        tokio::spawn(async move {
+            if let Some(synced) = lyrics_client::fetch_lrclib_lyrics(
+                &http,
+                &vid,
+                &title,
+                &author,
+                album.as_deref(),
+                duration_seconds,
+            )
+            .await
+            {
+                let cur_id = st_store
+                    .get_state()
+                    .await
+                    .video_details
+                    .map(|v| v.id)
+                    .unwrap_or_default();
+                if cur_id == vid {
+                    st_store.emit(PlayerEvent::SyncedLyricsAvailable(Some(synced)));
+                }
+            }
+        });
+    }
+}
+
+fn spawn_next_prefetch_and_gapless(
+    innertube: InnerTubeClient,
+    store: PlayerStateStore,
+    audio: AudioEngine,
+    current_id: String,
+    downloads_dir: std::path::PathBuf,
+    allow_gapless_stage: bool,
+) {
+    tokio::spawn(async move {
+        let Some(next_idx) = store.next_index(false).await else {
+            return;
+        };
+        let Some(next_item) = store
+            .get_state()
+            .await
+            .queue
+            .and_then(|q| q.items.get(next_idx).cloned())
+        else {
+            return;
+        };
+        let next_vid = next_item.video_id;
+        if next_vid == current_id {
+            return;
+        }
+
+        if allow_gapless_stage {
+            let dm = DownloadManager::new(downloads_dir);
+            let next_vid_dl = next_vid.clone();
+            let offline_path = tokio::task::spawn_blocking(move || {
+                dm.list()
+                    .into_iter()
+                    .find(|t| t.video_id == next_vid_dl)
+                    .map(|t| std::path::PathBuf::from(&t.file_path))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(path) = offline_path {
+                let state = store.get_state().await;
+                if state.track_state != VideoState::Unknown
+                    && store.next_index(false).await == Some(next_idx)
+                    && state.video_details.is_some_and(|v| v.id == current_id)
+                {
+                    audio.stage_gapless_file(next_vid, path);
+                }
+                return;
+            }
+        }
+
+        if let Ok(stream) = innertube.resolve_audio_stream(&next_vid).await {
+            let state = store.get_state().await;
+            if state.track_state == VideoState::Unknown
+                || store.next_index(false).await != Some(next_idx)
+                || state.video_details.is_none_or(|v| v.id != current_id)
+                || state
+                    .queue
+                    .as_ref()
+                    .and_then(|q| q.items.get(next_idx))
+                    .is_none_or(|v| v.video_id != next_vid)
+            {
+                return;
+            }
+            innertube
+                .remember_next(next_vid.clone(), stream.clone())
+                .await;
+            audio.prefetch(
+                next_vid.clone(),
+                stream.url.clone(),
+                stream.mime_type.clone(),
+                stream.user_agent.clone(),
+                stream.content_length,
+            );
+            if allow_gapless_stage {
+                audio.stage_gapless_next(
+                    next_vid,
+                    stream.url,
+                    stream.mime_type,
+                    stream.user_agent,
+                    stream.content_length,
+                );
+            }
+        }
+    });
 }

@@ -11,8 +11,10 @@ use decoder::{
     DecodeControl, OpenedStream,
 };
 use dsp::{DspSource, SharedDsp, VISUALIZER_BANDS};
+use gapless::{GaplessChainSource, GaplessQueued, GaplessSlot, GaplessTransition};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{OutputStream, OutputStreamHandle, Sink};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -174,6 +176,12 @@ struct LatestAudioControls {
     seek: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GaplessTransitionEvent {
+    pub generation: u64,
+    pub video_id: String,
+}
+
 enum AudioCommand {
     LoadAndPlay {
         video_id: Option<String>,
@@ -196,6 +204,18 @@ enum AudioCommand {
         user_agent: String,
         content_length: Option<u64>,
     },
+    StageGaplessNext {
+        video_id: String,
+        url: String,
+        mime_type: String,
+        user_agent: String,
+        content_length: Option<u64>,
+    },
+    StageGaplessFile {
+        video_id: String,
+        path: PathBuf,
+    },
+    ClearGaplessNext,
     SetSpeed(f32),
     SetCrossfadeSecs(f32),
 }
@@ -207,6 +227,7 @@ pub struct AudioEngine {
     latest_controls: Arc<Mutex<LatestAudioControls>>,
     wake_tx: Sender<()>,
     status: Arc<Mutex<AudioStatus>>,
+    gapless_events: Arc<Mutex<VecDeque<GaplessTransitionEvent>>>,
     dsp: SharedDsp,
 }
 
@@ -219,6 +240,7 @@ impl AudioEngine {
             latest_controls: Default::default(),
             wake_tx: channel::bounded(1).0,
             status: Default::default(),
+            gapless_events: Default::default(),
             dsp: SharedDsp::new(),
         }
     }
@@ -230,8 +252,10 @@ impl AudioEngine {
         let (wake_tx, wake_rx) = channel::bounded::<()>(1);
         let latest_controls = Arc::new(Mutex::new(LatestAudioControls::default()));
         let status = Arc::new(Mutex::new(AudioStatus::default()));
+        let gapless_events = Arc::new(Mutex::new(VecDeque::new()));
         let dsp = SharedDsp::new();
         let status_clone = status.clone();
+        let gapless_clone = gapless_events.clone();
         let dsp_clone = dsp.clone();
         let latest_clone = latest_controls.clone();
 
@@ -244,6 +268,7 @@ impl AudioEngine {
                     wake_rx,
                     latest_clone,
                     status_clone,
+                    gapless_clone,
                     dsp_clone,
                 );
             })?;
@@ -254,6 +279,7 @@ impl AudioEngine {
             latest_controls,
             wake_tx,
             status,
+            gapless_events,
             dsp,
         })
     }
@@ -354,6 +380,38 @@ impl AudioEngine {
             user_agent,
             content_length,
         });
+    }
+
+    pub fn stage_gapless_next(
+        &self,
+        video_id: String,
+        url: String,
+        mime_type: String,
+        user_agent: String,
+        content_length: Option<u64>,
+    ) {
+        let _ = self.send_cmd(AudioCommand::StageGaplessNext {
+            video_id,
+            url,
+            mime_type,
+            user_agent,
+            content_length,
+        });
+    }
+
+    pub fn stage_gapless_file(&self, video_id: String, path: PathBuf) {
+        let _ = self.send_cmd(AudioCommand::StageGaplessFile { video_id, path });
+    }
+
+    pub fn clear_gapless_next(&self) {
+        let _ = self.send_cmd(AudioCommand::ClearGaplessNext);
+    }
+
+    pub fn take_gapless_transition(&self) -> Option<GaplessTransitionEvent> {
+        self.gapless_events
+            .lock()
+            .ok()
+            .and_then(|mut q| q.pop_front())
     }
 
     pub fn try_play(&self) -> std::result::Result<(), AudioCommandError> {
@@ -458,9 +516,32 @@ enum OpenResult {
         generation: u64,
         opened: Box<OpenedStream>,
     },
+    GaplessReady {
+        parent_generation: u64,
+        video_id: String,
+        opened: Box<OpenedStream>,
+    },
     Failed {
         generation: u64,
         error: String,
+    },
+}
+
+enum GaplessOpenJob {
+    Network {
+        parent_generation: u64,
+        video_id: String,
+        url: String,
+        mime_type: String,
+        user_agent: String,
+        content_length: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    },
+    File {
+        parent_generation: u64,
+        video_id: String,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
     },
 }
 
@@ -874,12 +955,23 @@ fn submit_reopen_track(
     }
 }
 
+fn clear_gapless_stage(
+    active_gapless_cancel: &mut Option<Arc<AtomicBool>>,
+    active_gapless_slot: &Option<GaplessSlot>,
+) {
+    cancel_token(active_gapless_cancel);
+    if let Some(ref slot) = active_gapless_slot {
+        slot.clear();
+    }
+}
+
 fn audio_thread_main(
     critical_rx: Receiver<CriticalAudioCommand>,
     normal_rx: Receiver<AudioCommand>,
     wake_rx: Receiver<()>,
     latest_controls: Arc<Mutex<LatestAudioControls>>,
     status: Arc<Mutex<AudioStatus>>,
+    gapless_events: Arc<Mutex<VecDeque<GaplessTransitionEvent>>>,
     dsp: SharedDsp,
 ) {
     let mut desired_device: Option<String> = None;
@@ -1015,7 +1107,7 @@ fn audio_thread_main(
         }
     };
 
-    let prefetch_tx = open_tx;
+    let prefetch_tx = open_tx.clone();
     let prefetch_worker =
         match LatestSlotWorker::spawn("ytmd-prefetch-open-worker", move |job: PrefetchJob| {
             if job.cancel.load(Ordering::Acquire) {
@@ -1051,6 +1143,85 @@ fn audio_thread_main(
                 return;
             }
         };
+
+    let gapless_open_tx = open_tx;
+    let gapless_worker =
+        match LatestSlotWorker::spawn("ytmd-gapless-open-worker", move |job: GaplessOpenJob| {
+            let (parent_generation, video_id, res) = match job {
+                GaplessOpenJob::Network {
+                    parent_generation,
+                    video_id,
+                    url,
+                    mime_type,
+                    user_agent,
+                    content_length,
+                    cancel,
+                } => {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let res = open_decode_session_cancellable(
+                        url,
+                        mime_type,
+                        user_agent,
+                        content_length,
+                        cancel.clone(),
+                    );
+                    if cancel.load(Ordering::Acquire) {
+                        if let Ok(opened) = res {
+                            opened.control.cancel();
+                        }
+                        return;
+                    }
+                    (parent_generation, video_id, res)
+                }
+                GaplessOpenJob::File {
+                    parent_generation,
+                    video_id,
+                    path,
+                    cancel,
+                } => {
+                    if cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let res = open_decode_file_cancellable(path, cancel.clone());
+                    if cancel.load(Ordering::Acquire) {
+                        if let Ok(opened) = res {
+                            opened.control.cancel();
+                        }
+                        return;
+                    }
+                    (parent_generation, video_id, res)
+                }
+            };
+            match res {
+                Ok(opened) => {
+                    if gapless_open_tx
+                        .send(OpenResult::GaplessReady {
+                            parent_generation,
+                            video_id,
+                            opened: Box::new(opened),
+                        })
+                        .is_err()
+                    {
+                        warn!("Failed to deliver gapless-ready session");
+                    }
+                }
+                Err(err) => warn!(%err, "Gapless stage open failed"),
+            }
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                open_worker.shutdown();
+                prefetch_worker.shutdown();
+                error!("Failed to spawn audio gapless worker: {e}");
+                return;
+            }
+        };
+
+    let (gapless_trans_tx, gapless_trans_rx) = channel::bounded::<GaplessTransition>(4);
+    let mut active_gapless_slot: Option<GaplessSlot> = None;
+    let mut active_gapless_cancel: Option<Arc<AtomicBool>> = None;
 
     let mut sink: Option<Sink> = None;
     let mut sessions = SessionCoordinator::new();
@@ -1115,6 +1286,8 @@ fn audio_thread_main(
                         old.cancel.store(true, Ordering::Release);
                     }
                     cancel_token(&mut active_prefetch_cancel);
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    active_gapless_slot = None;
                     sessions.bump_generation_and_cancel_all();
                     current_track = None;
                     pending_seek = None;
@@ -1158,6 +1331,8 @@ fn audio_thread_main(
                     }
                 }
                 CriticalAudioCommand::SetOutputDevice(dev_name) => {
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    active_gapless_slot = None;
                     desired_device = dev_name.filter(|s| !s.trim().is_empty());
                     match open_output_stream_validated(desired_device.as_deref()) {
                         Ok(new_output) => {
@@ -1226,6 +1401,7 @@ fn audio_thread_main(
 
         if shutdown_requested {
             cancel_token(&mut active_prefetch_cancel);
+            clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
             sessions.bump_generation_and_cancel_all();
             if let Some(old) = prefetched.take() {
                 old.cancel.store(true, Ordering::Release);
@@ -1241,6 +1417,7 @@ fn audio_thread_main(
             }
             open_worker.shutdown();
             prefetch_worker.shutdown();
+            gapless_worker.shutdown();
             break;
         }
 
@@ -1264,6 +1441,7 @@ fn audio_thread_main(
                 }
             }
             if let Some(secs) = guard.seek.take() {
+                clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
                 if let Some(ref session) = sessions.active {
                     session.control.request_seek(secs);
                 } else {
@@ -1289,6 +1467,8 @@ fn audio_thread_main(
                     muted,
                 } => {
                     cancel_token(&mut active_prefetch_cancel);
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    active_gapless_slot = None;
                     let (this_gen, cancel) = sessions.begin_open();
                     pending_pause = false;
                     pending_seek = None;
@@ -1395,6 +1575,8 @@ fn audio_thread_main(
                     muted,
                 } => {
                     cancel_token(&mut active_prefetch_cancel);
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    active_gapless_slot = None;
                     let (this_gen, cancel) = sessions.begin_open();
                     pending_pause = false;
                     pending_seek = None;
@@ -1503,6 +1685,46 @@ fn audio_thread_main(
                         cancel,
                     });
                 }
+                AudioCommand::StageGaplessNext {
+                    video_id,
+                    url,
+                    mime_type,
+                    user_agent,
+                    content_length,
+                } => {
+                    if crossfade_secs > 0.05 || !track_loaded || active_gapless_slot.is_none() {
+                        continue;
+                    }
+                    cancel_token(&mut active_gapless_cancel);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_gapless_cancel = Some(cancel.clone());
+                    gapless_worker.submit(GaplessOpenJob::Network {
+                        parent_generation: sessions.generation,
+                        video_id,
+                        url,
+                        mime_type,
+                        user_agent,
+                        content_length,
+                        cancel,
+                    });
+                }
+                AudioCommand::StageGaplessFile { video_id, path } => {
+                    if crossfade_secs > 0.05 || !track_loaded || active_gapless_slot.is_none() {
+                        continue;
+                    }
+                    cancel_token(&mut active_gapless_cancel);
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_gapless_cancel = Some(cancel.clone());
+                    gapless_worker.submit(GaplessOpenJob::File {
+                        parent_generation: sessions.generation,
+                        video_id,
+                        path,
+                        cancel,
+                    });
+                }
+                AudioCommand::ClearGaplessNext => {
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                }
                 AudioCommand::SetSpeed(speed) => {
                     current_speed = speed.clamp(0.5, 2.0);
                     if let Some(ref s) = sink {
@@ -1511,6 +1733,9 @@ fn audio_thread_main(
                 }
                 AudioCommand::SetCrossfadeSecs(secs) => {
                     crossfade_secs = secs.clamp(0.0, 12.0);
+                    if crossfade_secs > 0.05 {
+                        clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    }
                 }
             }
         }
@@ -1542,6 +1767,8 @@ fn audio_thread_main(
                         old_fade.sink.stop();
                     }
                     fade_in = None;
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
+                    active_gapless_slot = None;
                     sessions.cancel_active();
                     if let Some(old_sink) = sink.take() {
                         old_sink.stop();
@@ -1652,7 +1879,13 @@ fn audio_thread_main(
                                 fade_in = None;
                             }
                             new_sink.set_speed(current_speed);
-                            let dsp_source = DspSource::new(opened.source, dsp.clone());
+                            let gapless_slot = GaplessSlot::new();
+                            let gapless_source = GaplessChainSource::new(
+                                opened.source,
+                                gapless_slot.clone(),
+                                Some(gapless_trans_tx.clone()),
+                            );
+                            let dsp_source = DspSource::new(gapless_source, dsp.clone());
                             if let Some(pos) = pending_seek.take() {
                                 new_session.control.request_seek(pos);
                             }
@@ -1664,6 +1897,7 @@ fn audio_thread_main(
                                 new_sink.play();
                             }
                             sink = Some(new_sink);
+                            active_gapless_slot = Some(gapless_slot);
                             sessions.active = Some(new_session);
                             track_loaded = true;
                             finished_emitted = false;
@@ -1685,6 +1919,35 @@ fn audio_thread_main(
                                 s.last_error = Some(e.to_string());
                             }
                         }
+                    }
+                }
+                OpenResult::GaplessReady {
+                    parent_generation,
+                    video_id,
+                    opened,
+                } => {
+                    let opened = *opened;
+                    let compatible = parent_generation == sessions.generation
+                        && crossfade_secs <= 0.05
+                        && sessions.active.as_ref().is_some_and(|active| {
+                            active.control.sample_rate == opened.control.sample_rate
+                                && active.control.channels == opened.control.channels
+                        });
+                    if let (true, Some(ref slot)) = (compatible, &active_gapless_slot) {
+                        if active_gapless_cancel
+                            .as_ref()
+                            .is_some_and(|tok| Arc::ptr_eq(tok, &opened.control.cancel))
+                        {
+                            active_gapless_cancel = None;
+                        }
+                        slot.stage(GaplessQueued {
+                            generation: parent_generation,
+                            video_id,
+                            source: opened.source,
+                            control: opened.control,
+                        });
+                    } else {
+                        opened.control.cancel();
                     }
                 }
                 OpenResult::Failed {
@@ -1726,6 +1989,32 @@ fn audio_thread_main(
         }
 
         if let Some(ref mut ramp) = fade_in {
+            while let Ok(trans) = gapless_trans_rx.try_recv() {
+                if trans.generation != sessions.generation {
+                    trans.control.cancel();
+                    continue;
+                }
+                sessions.active = Some(PlaybackSession {
+                    generation: trans.generation,
+                    control: trans.control,
+                });
+                finished_emitted = false;
+                if let Ok(mut s) = status.lock() {
+                    s.position_secs = 0.0;
+                    s.is_finished = false;
+                    s.has_track = true;
+                    s.is_playing = !pending_pause;
+                    s.last_error = None;
+                    s.last_error_kind = None;
+                }
+                if let Ok(mut q) = gapless_events.lock() {
+                    q.push_back(GaplessTransitionEvent {
+                        generation: trans.generation,
+                        video_id: trans.video_id,
+                    });
+                }
+            }
+
             if let Some(ref active_sink) = sink {
                 let is_paused = pending_pause || active_sink.is_paused();
                 if let Some(ref s) = sessions.active {
@@ -1742,6 +2031,32 @@ fn audio_thread_main(
                 }
             } else {
                 fade_in = None;
+            }
+        }
+
+        while let Ok(trans) = gapless_trans_rx.try_recv() {
+            if trans.generation != sessions.generation {
+                trans.control.cancel();
+                continue;
+            }
+            sessions.active = Some(PlaybackSession {
+                generation: trans.generation,
+                control: trans.control,
+            });
+            finished_emitted = false;
+            if let Ok(mut s) = status.lock() {
+                s.position_secs = 0.0;
+                s.is_finished = false;
+                s.has_track = true;
+                s.is_playing = !pending_pause;
+                s.last_error = None;
+                s.last_error_kind = None;
+            }
+            if let Ok(mut q) = gapless_events.lock() {
+                q.push_back(GaplessTransitionEvent {
+                    generation: trans.generation,
+                    video_id: trans.video_id,
+                });
             }
         }
 
@@ -1788,6 +2103,7 @@ fn audio_thread_main(
                 Ok(crit) => pending_critical = Some(crit),
                 Err(_) => {
                     cancel_token(&mut active_prefetch_cancel);
+                    clear_gapless_stage(&mut active_gapless_cancel, &active_gapless_slot);
                     sessions.bump_generation_and_cancel_all();
                     if let Some(old) = prefetched.take() {
                         old.cancel.store(true, Ordering::Release);
@@ -1803,10 +2119,38 @@ fn audio_thread_main(
                     }
                     open_worker.shutdown();
                     prefetch_worker.shutdown();
+                    gapless_worker.shutdown();
                     break;
                 }
             },
             recv(wake_rx) -> _ => {}
+            recv(gapless_trans_rx) -> trans => {
+                if let Ok(trans) = trans {
+                    if trans.generation != sessions.generation {
+                        trans.control.cancel();
+                    } else {
+                        sessions.active = Some(PlaybackSession {
+                            generation: trans.generation,
+                            control: trans.control,
+                        });
+                        finished_emitted = false;
+                        if let Ok(mut s) = status.lock() {
+                            s.position_secs = 0.0;
+                            s.is_finished = false;
+                            s.has_track = true;
+                            s.is_playing = !pending_pause;
+                            s.last_error = None;
+                            s.last_error_kind = None;
+                        }
+                        if let Ok(mut q) = gapless_events.lock() {
+                            q.push_back(GaplessTransitionEvent {
+                                generation: trans.generation,
+                                video_id: trans.video_id,
+                            });
+                        }
+                    }
+                }
+            }
             recv(normal_rx) -> cmd => {
                 if let Ok(cmd) = cmd {
                     pending_cmd = Some(cmd);
@@ -2048,6 +2392,7 @@ mod tests {
             latest_controls: latest_controls.clone(),
             wake_tx,
             status: Default::default(),
+            gapless_events: Default::default(),
             dsp: SharedDsp::new(),
         };
 
@@ -2093,5 +2438,56 @@ mod tests {
             Ok(CriticalAudioCommand::Stop)
         ));
         assert_eq!(normal_rx.len(), COMMAND_CHANNEL_CAPACITY);
+    }
+
+    #[test]
+    fn gapless_engine_queues_and_drains_transition_events() {
+        let (critical_tx, _critical_rx) =
+            channel::bounded::<CriticalAudioCommand>(CRITICAL_COMMAND_CAPACITY);
+        let (normal_tx, normal_rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
+        let (wake_tx, _wake_rx) = channel::bounded::<()>(1);
+        let gapless_events = Arc::new(Mutex::new(VecDeque::new()));
+        let engine = AudioEngine {
+            critical_tx,
+            normal_tx,
+            latest_controls: Default::default(),
+            wake_tx,
+            status: Default::default(),
+            gapless_events: gapless_events.clone(),
+            dsp: SharedDsp::new(),
+        };
+
+        engine.stage_gapless_next(
+            "vid_next".to_string(),
+            "https://example.com/audio.m4a".to_string(),
+            "audio/mp4".to_string(),
+            "ua".to_string(),
+            Some(12345),
+        );
+        engine.clear_gapless_next();
+        assert!(matches!(
+            normal_rx.try_recv(),
+            Ok(AudioCommand::StageGaplessNext { .. })
+        ));
+        assert!(matches!(
+            normal_rx.try_recv(),
+            Ok(AudioCommand::ClearGaplessNext)
+        ));
+
+        gapless_events
+            .lock()
+            .unwrap()
+            .push_back(GaplessTransitionEvent {
+                generation: 42,
+                video_id: "vid_next".to_string(),
+            });
+        assert_eq!(
+            engine.take_gapless_transition(),
+            Some(GaplessTransitionEvent {
+                generation: 42,
+                video_id: "vid_next".to_string(),
+            })
+        );
+        assert_eq!(engine.take_gapless_transition(), None);
     }
 }
