@@ -2,7 +2,7 @@ use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,6 +14,9 @@ const VIDEO_FPS: f64 = 30.0;
 const FRAME_BYTES: usize = VIDEO_W * VIDEO_H * 3;
 const INITIAL_PROBE_BYTES: u64 = 256 * 1024;
 const PROXY_CHUNK_BYTES: u64 = 1024 * 1024;
+const MAX_PROXY_CONNECTIONS: usize = 8;
+const MAX_PROXY_HEADERS: usize = 32;
+const MAX_PROXY_HEADER_LINE_BYTES: usize = 4096;
 
 /// Parse an HTTP `Range: bytes=...` header value against `total_len`.
 /// Returns `Some((start, end_inclusive))` if satisfiable, or `None` if invalid/unsatisfiable.
@@ -54,9 +57,19 @@ fn parse_range_header(value: &str, total_len: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
+struct ProxyConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ProxyConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct RangeProxy {
     local_url: String,
     stop: Arc<AtomicBool>,
+    active_conns: Arc<AtomicUsize>,
+    listener_handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RangeProxy {
@@ -98,20 +111,33 @@ impl RangeProxy {
 
         let proxy_stop = Arc::new(AtomicBool::new(false));
         let stop_loop = proxy_stop.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let active_loop = active_conns.clone();
 
-        std::thread::Builder::new()
+        let listener_handle = std::thread::Builder::new()
             .name("ytmd-video-proxy".into())
             .spawn(move || {
                 while !stop_loop.load(Ordering::Relaxed) && !parent_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
+                            let prev = active_loop.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_PROXY_CONNECTIONS {
+                                active_loop.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
                             let f = fetcher.clone();
                             let fc = first_chunk.clone();
                             let s1 = stop_loop.clone();
                             let s2 = parent_stop.clone();
+                            let guard = ProxyConnGuard(active_loop.clone());
                             let _ = std::thread::Builder::new()
                                 .name("ytmd-video-proxy-conn".into())
                                 .spawn(move || {
+                                    let _guard = guard;
                                     handle_proxy_conn(stream, f, fc, total_len, s1, s2);
                                 });
                         }
@@ -127,13 +153,24 @@ impl RangeProxy {
         Ok(Self {
             local_url: format!("http://127.0.0.1:{port}/video"),
             stop: proxy_stop,
+            active_conns,
+            listener_handle: Some(listener_handle),
         })
+    }
+
+    #[cfg(test)]
+    fn active_connections(&self) -> usize {
+        self.active_conns.load(Ordering::Acquire)
     }
 }
 
 impl Drop for RangeProxy {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.listener_handle.take() {
+            let _ = handle.join();
+        }
+        let _ = &self.active_conns;
     }
 }
 
@@ -150,7 +187,9 @@ fn handle_proxy_conn<F: RangeFetcher>(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut method = String::new();
+    let mut path = String::new();
     let mut range_header: Option<String> = None;
+    let mut header_too_large = false;
 
     {
         let mut reader = BufReader::new(&stream);
@@ -158,21 +197,35 @@ fn handle_proxy_conn<F: RangeFetcher>(
         if reader
             .read_line(&mut first_line)
             .ok()
-            .filter(|&n| n > 0)
+            .filter(|&n| n > 0 && n <= MAX_PROXY_HEADER_LINE_BYTES)
             .is_none()
         {
             return;
         }
-        if let Some(m) = first_line.split_whitespace().next() {
+        let mut parts = first_line.split_whitespace();
+        if let Some(m) = parts.next() {
             method = m.to_ascii_uppercase();
         }
+        if let Some(p) = parts.next() {
+            path = p.to_string();
+        }
+        let mut header_count = 0usize;
         loop {
             let mut line = String::new();
             match reader.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {
+                Ok(n) => {
+                    if n > MAX_PROXY_HEADER_LINE_BYTES {
+                        header_too_large = true;
+                        break;
+                    }
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
+                        break;
+                    }
+                    header_count += 1;
+                    if header_count > MAX_PROXY_HEADERS {
+                        header_too_large = true;
                         break;
                     }
                     if let Some((name, val)) = trimmed.split_once(':') {
@@ -185,8 +238,20 @@ fn handle_proxy_conn<F: RangeFetcher>(
         }
     }
 
+    if header_too_large {
+        let _ = stream.write_all(
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+
     if method != "GET" && method != "HEAD" {
         let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    if path != "/video" {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
         return;
     }
 
@@ -810,6 +875,85 @@ mod tests {
         );
         assert_eq!(&resp[header_end + 4..], &payload[300_000..]);
 
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn range_proxy_rejects_invalid_path_method_and_excessive_headers() {
+        let payload = vec![0xAAu8; 300_000];
+        let fetcher = Arc::new(MockFetcher { data: payload });
+        let stop = Arc::new(AtomicBool::new(false));
+        let proxy = RangeProxy::start_with_fetcher(fetcher, stop.clone()).unwrap();
+        let addr = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/video")
+            .unwrap();
+
+        let send_raw = |req: &str| -> String {
+            let mut conn = TcpStream::connect(addr).unwrap();
+            conn.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            let _ = conn.read_to_string(&mut resp);
+            resp
+        };
+
+        assert!(
+            send_raw("POST /video HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("HTTP/1.1 405")
+        );
+        assert!(
+            send_raw("GET /other HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").starts_with("HTTP/1.1 404")
+        );
+
+        let mut many_headers = String::from("GET /video HTTP/1.1\r\n");
+        for i in 0..=MAX_PROXY_HEADERS {
+            many_headers.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        many_headers.push_str("\r\n");
+        assert!(send_raw(&many_headers).starts_with("HTTP/1.1 431"));
+
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn range_proxy_enforces_max_concurrent_connections_and_cleans_up() {
+        let payload = vec![0x55u8; 300_000];
+        let fetcher = Arc::new(MockFetcher { data: payload });
+        let stop = Arc::new(AtomicBool::new(false));
+        let proxy = RangeProxy::start_with_fetcher(fetcher, stop.clone()).unwrap();
+        let addr = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/video")
+            .unwrap();
+
+        // Open MAX_PROXY_CONNECTIONS idle sockets (no request sent yet, held open up to read timeout).
+        let mut held = Vec::new();
+        for _ in 0..MAX_PROXY_CONNECTIONS {
+            held.push(TcpStream::connect(addr).unwrap());
+        }
+        let wait_start = Instant::now();
+        while proxy.active_connections() < MAX_PROXY_CONNECTIONS
+            && wait_start.elapsed() < Duration::from_secs(1)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(proxy.active_connections(), MAX_PROXY_CONNECTIONS);
+
+        // Next connection must be rejected immediately with 503.
+        let mut overflow = TcpStream::connect(addr).unwrap();
+        let mut resp = String::new();
+        let _ = overflow.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 503"), "{resp}");
+
+        drop(held);
+        let cleanup_start = Instant::now();
+        while proxy.active_connections() > 0 && cleanup_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(proxy.active_connections(), 0);
         stop.store(true, Ordering::SeqCst);
     }
 
