@@ -57,7 +57,7 @@ pub async fn run_controller(
                     if innertube_hook.auth_epoch() != epoch {
                         return;
                     }
-                    if let Err(e) = saver_hook.save_now_with_vault(snapshot).await {
+                    if let Err(e) = saver_hook.save_now_with_vault_for_epoch(snapshot, epoch).await {
                         store_hook.emit(PlayerEvent::Error(format!(
                             "Error al guardar tokens OAuth renovados: {e}"
                         )));
@@ -89,6 +89,7 @@ pub async fn run_controller(
     > = None;
     let mut deferred_seek = None;
     let mut pause_on_load = false;
+    let mut active_login_task: Option<tokio::task::JoinHandle<()>> = None;
     let start_track = |id: String, playlist_id, replace| {
         let (store, innertube, audio, config, config_saver, last, segments) = (
             &store,
@@ -538,36 +539,48 @@ pub async fn run_controller(
                         });
                     }
                     PlayerCommand::VerifyAndImportAccount { cookie, respond_to } => {
-                        let res = verify_and_import_account(&cookie, &innertube, &config).await;
+                        let res = verify_and_import_account(&cookie, &innertube, &config, &config_saver).await;
                         let _ = respond_to.send(res);
                     }
                     PlayerCommand::StartBrowserLogin { respond_to } => {
+                        if let Some(prev) = active_login_task.take() {
+                            prev.abort();
+                        }
                         let it = innertube.clone();
                         let cfg = config.clone();
-                        tokio::spawn(async move {
+                        let saver = config_saver.clone();
+                        active_login_task = Some(tokio::spawn(async move {
                             let profile_dir = AppConfig::config_dir().join("browser-auth");
                             let res = match ytmd_innertube::browser_login::run_browser_login(&profile_dir).await
                             {
-                                Ok(cookie) => verify_and_import_account(&cookie, &it, &cfg).await,
+                                Ok(cookie) => verify_and_import_account(&cookie, &it, &cfg, &saver).await,
                                 Err(e) => Err(e.to_string()),
                             };
                             let _ = respond_to.send(res);
-                        });
+                        }));
                     }
                     PlayerCommand::StartOAuthWebLogin {
                         client_id,
                         client_secret,
                         respond_to,
                     } => {
+                        if let Some(prev) = active_login_task.take() {
+                            prev.abort();
+                        }
                         let it = innertube.clone();
                         let cfg = config.clone();
-                        tokio::spawn(async move {
-                            let res = start_oauth_web_login(&client_id, &client_secret, &it, &cfg).await;
+                        let saver = config_saver.clone();
+                        active_login_task = Some(tokio::spawn(async move {
+                            let res = start_oauth_web_login(&client_id, &client_secret, &it, &cfg, &saver).await;
                             let _ = respond_to.send(res);
-                        });
+                        }));
                     }
                     PlayerCommand::Logout => {
+                        if let Some(prev) = active_login_task.take() {
+                            prev.abort();
+                        }
                         innertube.clear_auth().await;
+                        let epoch = innertube.auth_epoch();
                         let snapshot = {
                             let mut cfg = config.write().await;
                             cfg.auth.youtube_cookie = None;
@@ -576,7 +589,7 @@ pub async fn run_controller(
                             cfg.auth.oauth_expires_at = None;
                             cfg.clone()
                         };
-                        if let Err(e) = config_saver.save_now_with_vault(snapshot).await {
+                        if let Err(e) = config_saver.save_now_with_vault_for_epoch(snapshot, epoch).await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -1059,35 +1072,50 @@ async fn verify_and_import_account(
     raw_input: &str,
     innertube: &InnerTubeClient,
     config: &Arc<RwLock<AppConfig>>,
+    config_saver: &crate::config_saver::ConfigSaver,
 ) -> Result<(ytmd_core::AccountInfo, ytmd_core::LibraryData), String> {
     let normalized = ytmd_innertube::auth::normalize_cookie_input(raw_input).ok_or_else(|| {
         "No se encontró SAPISID en el texto pegado. Copia el comando cURL o el header Cookie desde music.youtube.com con la sesión iniciada.".to_string()
     })?;
 
+    let start_epoch = innertube.auth_epoch();
     innertube.set_cookie(Some(normalized.clone())).await;
+    let committed_epoch = innertube.auth_epoch();
 
     let account = match innertube.get_account_info().await {
         Ok(Some(acc)) => acc,
         Ok(None) => {
-            let prev = config.read().await.auth.youtube_cookie.clone();
-            innertube.set_cookie(prev).await;
+            if innertube.auth_epoch() == committed_epoch {
+                let prev = config.read().await.auth.youtube_cookie.clone();
+                innertube.set_cookie(prev).await;
+            }
             return Err(
                 "La cookie no corresponde a una sesión activa de YouTube Music.".to_string(),
             );
         }
         Err(e) => {
-            let prev = config.read().await.auth.youtube_cookie.clone();
-            innertube.set_cookie(prev).await;
+            if innertube.auth_epoch() == committed_epoch {
+                let prev = config.read().await.auth.youtube_cookie.clone();
+                innertube.set_cookie(prev).await;
+            }
             return Err(format!("Error al verificar la cuenta: {e}"));
         }
     };
 
-    {
+    if innertube.auth_epoch() != committed_epoch || committed_epoch == start_epoch {
+        return Err("La sesión cambió durante la verificación de cuenta.".to_string());
+    }
+
+    let snapshot = {
         let mut cfg = config.write().await;
         cfg.auth.youtube_cookie = Some(normalized);
-        if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
-            return Err(format!("Error al guardar: {e}"));
-        }
+        cfg.clone()
+    };
+    if let Err(e) = config_saver
+        .save_now_with_vault_for_epoch(snapshot, committed_epoch)
+        .await
+    {
+        return Err(format!("Error al guardar: {e}"));
     }
 
     let library = innertube.get_library_full().await.map_err(|e| {
@@ -1105,6 +1133,7 @@ async fn start_oauth_web_login(
     client_secret: &str,
     innertube: &InnerTubeClient,
     config: &Arc<RwLock<AppConfig>>,
+    config_saver: &crate::config_saver::ConfigSaver,
 ) -> Result<
     (
         ytmd_core::AccountInfo,
@@ -1113,6 +1142,7 @@ async fn start_oauth_web_login(
     ),
     String,
 > {
+    let start_epoch = innertube.auth_epoch();
     let tokens = ytmd_innertube::oauth::run_local_oauth_flow(
         innertube.http_client(),
         client_id,
@@ -1122,23 +1152,32 @@ async fn start_oauth_web_login(
     .await
     .map_err(|e| e.to_string())?;
 
+    if innertube.auth_epoch() != start_epoch {
+        return Err("La sesión cambió durante el flujo OAuth.".to_string());
+    }
+
     let state = ytmd_innertube::oauth::OAuthState {
         client_id: client_id.trim().to_string(),
         client_secret: client_secret.trim().to_string(),
         tokens: tokens.clone(),
     };
     innertube.set_oauth_state(Some(state)).await;
+    let committed_epoch = innertube.auth_epoch();
 
-    {
+    let snapshot = {
         let mut cfg = config.write().await;
         cfg.auth.oauth_client_id = client_id.trim().to_string();
         cfg.auth.oauth_client_secret = client_secret.trim().to_string();
         cfg.auth.oauth_access_token = Some(tokens.access_token.clone());
         cfg.auth.oauth_refresh_token = tokens.refresh_token.clone();
         cfg.auth.oauth_expires_at = Some(tokens.expires_at);
-        if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
-            return Err(format!("Error al guardar: {e}"));
-        }
+        cfg.clone()
+    };
+    if let Err(e) = config_saver
+        .save_now_with_vault_for_epoch(snapshot, committed_epoch)
+        .await
+    {
+        return Err(format!("Error al guardar: {e}"));
     }
 
     let account = innertube

@@ -17,13 +17,16 @@ use lastfm::LastFmHandle;
 use listenbrainz::ListenBrainzHandle;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
-use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommandSender, PlayerStateStore};
+use ytmd_core::{
+    AppConfig, ConfigPersistence, PendingAuthRequest, PlayerCommandSender, PlayerStateStore,
+};
 
 pub struct IntegrationManager {
     store: PlayerStateStore,
     cmd_tx: PlayerCommandSender,
     auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
     config: Arc<RwLock<AppConfig>>,
+    persistence: Option<Arc<dyn ConfigPersistence>>,
     companion: Option<CompanionServerHandle>,
     discord: Option<DiscordPresenceHandle>,
     lastfm: Option<LastFmHandle>,
@@ -36,12 +39,14 @@ impl IntegrationManager {
         cmd_tx: PlayerCommandSender,
         auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
         config: Arc<RwLock<AppConfig>>,
+        persistence: Option<Arc<dyn ConfigPersistence>>,
     ) -> Self {
         Self {
             store,
             cmd_tx,
             auth_prompt_tx,
             config,
+            persistence,
             companion: None,
             discord: None,
             lastfm: None,
@@ -65,6 +70,7 @@ impl IntegrationManager {
                 self.cmd_tx.clone(),
                 self.auth_prompt_tx.clone(),
                 self.config.clone(),
+                self.persistence.clone(),
             ));
         }
 
@@ -224,7 +230,7 @@ mod url_tests {
         let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
         let (auth_tx, _auth_rx) = tokio::sync::mpsc::channel(4);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut mgr = IntegrationManager::new(store, cmd_tx, auth_tx, Arc::new(RwLock::new(cfg)));
+        let mut mgr = IntegrationManager::new(store, cmd_tx, auth_tx, Arc::new(RwLock::new(cfg)), None);
         rt.block_on(mgr.sync_with_config());
         assert!(mgr.discord.is_none());
         assert!(mgr.lastfm.is_none());

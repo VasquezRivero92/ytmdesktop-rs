@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use ytmd_core::{
-    AppConfig, CompanionAuthToken, PendingAuthRequest, PlayerCommand, PlayerCommandSendError,
-    PlayerCommandSender, PlayerEvent, PlayerState, PlayerStateStore, RepeatMode,
+    AppConfig, CompanionAuthToken, ConfigPersistence, PendingAuthRequest, PlayerCommand,
+    PlayerCommandSendError, PlayerCommandSender, PlayerEvent, PlayerState, PlayerStateStore,
+    RepeatMode,
 };
 
 pub const MAX_TEMP_CODES: usize = 64;
@@ -39,6 +40,7 @@ pub struct CompanionSharedState {
     pub cmd_tx: PlayerCommandSender,
     pub auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
     pub config: Arc<RwLock<AppConfig>>,
+    pub persistence: Option<Arc<dyn ConfigPersistence>>,
     pub temp_codes: Arc<RwLock<HashMap<String, TempAuthEntry>>>,
     pub auth_prompt_permits: Arc<Semaphore>,
     pub ws_permits: Arc<Semaphore>,
@@ -554,21 +556,36 @@ async fn post_request_token(
     }
 
     let token = uuid::Uuid::new_v4().to_string().replace('-', "");
-    {
+    let token_id = uuid::Uuid::new_v4().to_string();
+    let snapshot = {
         let mut cfg = shared.config.write().await;
         cfg.integrations
             .companion_auth_tokens
             .push(CompanionAuthToken {
-                id: uuid::Uuid::new_v4().to_string(),
+                id: token_id.clone(),
                 app_id: entry.app_id,
                 app_name: entry.app_name,
                 token: token.clone(),
             });
-        if let Err(e) = crate::vault::save_config_with_vault(&cfg) {
-            cfg.integrations.companion_auth_tokens.pop();
-            tracing::error!(%e,"Cannot save authorization");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
+        cfg.clone()
+    };
+
+    let persist_res = if let Some(ref persistence) = shared.persistence {
+        persistence.save_now_with_vault(snapshot).await
+    } else {
+        tokio::task::spawn_blocking(move || crate::vault::save_config_with_vault(&snapshot))
+            .await
+            .map_err(|e| format!("Persistence task failed: {e}"))
+            .and_then(|r| r.map_err(|e| e.to_string()))
+    };
+
+    if let Err(e) = persist_res {
+        let mut cfg = shared.config.write().await;
+        cfg.integrations
+            .companion_auth_tokens
+            .retain(|t| t.id != token_id);
+        tracing::error!(%e, "Cannot save authorization");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
 
     Json(json!({ "token": token })).into_response()
@@ -723,6 +740,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -802,6 +820,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: temp_codes.clone(),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -875,6 +894,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -916,6 +936,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -974,6 +995,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -1047,6 +1069,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
@@ -1110,6 +1133,7 @@ mod tests {
             cmd_tx,
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
+            persistence: None,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits,
@@ -1131,5 +1155,122 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn post_request_token_uses_single_writer_without_holding_lock_and_rolls_back_on_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use ytmd_core::{ConfigPersistence, PersistFuture};
+
+        struct MockPersistence {
+            config: Arc<RwLock<AppConfig>>,
+            fail: AtomicBool,
+            called: AtomicBool,
+        }
+
+        impl ConfigPersistence for MockPersistence {
+            fn save_now_with_vault(&self, _snapshot: AppConfig) -> PersistFuture {
+                let cfg = self.config.clone();
+                let fail = self.fail.load(Ordering::Acquire);
+                self.called.store(true, Ordering::Release);
+                Box::pin(async move {
+                    // Must NOT hold the config write lock across persistence I/O.
+                    assert!(
+                        cfg.try_write().is_ok(),
+                        "config write lock was held during persistence I/O"
+                    );
+                    if fail {
+                        Err("simulated disk failure".to_string())
+                    } else {
+                        Ok(())
+                    }
+                })
+            }
+        }
+
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
+        let (auth_tx, mut auth_rx) = mpsc::channel(4);
+        let mut cfg = AppConfig::default();
+        cfg.integrations.companion_server_auth_window_enabled = true;
+        let config = Arc::new(RwLock::new(cfg));
+
+        let temp_codes = Arc::new(RwLock::new(HashMap::new()));
+        temp_codes.write().await.insert(
+            "pair-app".to_string(),
+            TempAuthEntry {
+                app_id: "pair-app".to_string(),
+                app_name: "Pair App".to_string(),
+                code: "1234".to_string(),
+                created_at: Instant::now(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+
+        let mock = Arc::new(MockPersistence {
+            config: config.clone(),
+            fail: AtomicBool::new(true),
+            called: AtomicBool::new(false),
+        });
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: config.clone(),
+            persistence: Some(mock.clone()),
+            temp_codes: temp_codes.clone(),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+            ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),
+        };
+        let app = build_router(shared, true);
+
+        tokio::spawn(async move {
+            while let Some(req) = auth_rx.recv().await {
+                let _ = req.respond_to.send(true);
+            }
+        });
+
+        let fail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/request")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"appId":"pair-app","code":"1234"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(mock.called.load(Ordering::Acquire));
+        assert!(config.read().await.integrations.companion_auth_tokens.is_empty());
+
+        // Now succeed with a fresh code.
+        mock.fail.store(false, Ordering::Release);
+        temp_codes.write().await.insert(
+            "pair-app".to_string(),
+            TempAuthEntry {
+                app_id: "pair-app".to_string(),
+                app_name: "Pair App".to_string(),
+                code: "5678".to_string(),
+                created_at: Instant::now(),
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/request")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"appId":"pair-app","code":"5678"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(config.read().await.integrations.companion_auth_tokens.len(), 1);
     }
 }

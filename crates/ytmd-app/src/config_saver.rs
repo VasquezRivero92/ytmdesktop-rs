@@ -1,21 +1,20 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
-use ytmd_core::{AppConfig, PlayerEvent, PlayerStateStore};
+use tokio::sync::{mpsc, oneshot, Notify};
+use ytmd_core::{AppConfig, ConfigPersistence, PersistFuture, PlayerEvent, PlayerStateStore};
 
 const SAVE_QUEUE_CAPACITY: usize = 128;
 
+type EpochProvider = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 enum SaveRequest {
-    Debounced {
-        rev: u64,
-        snapshot: AppConfig,
-    },
     Immediate {
         rev: u64,
         snapshot: AppConfig,
         sync_vault: bool,
+        expected_auth_epoch: Option<u64>,
         ack: oneshot::Sender<Result<(), String>>,
     },
     Flush {
@@ -25,26 +24,43 @@ enum SaveRequest {
 }
 
 /// Single-writer serialized persistence coordinator for `AppConfig` and OS vault secrets.
-/// Guarantees monotonic revision ordering, debounced coalescing, and synchronous shutdown flush.
+/// Guarantees monotonic revision ordering, latest-wins debounced coalescing, auth-epoch validation,
+/// and synchronous shutdown flush.
 #[derive(Clone)]
 pub struct ConfigSaver {
     tx: mpsc::Sender<SaveRequest>,
     seq: Arc<AtomicU64>,
+    latest_debounced: Arc<Mutex<Option<(u64, AppConfig)>>>,
+    debounce_notify: Arc<Notify>,
 }
 
 impl ConfigSaver {
-    pub fn spawn_default(store: PlayerStateStore) -> Self {
+    pub fn spawn_default_with_epoch(
+        store: PlayerStateStore,
+        auth_epoch_provider: EpochProvider,
+    ) -> Self {
         Self::spawn_internal(
             AppConfig::default_config_path(),
             Duration::from_millis(300),
             store,
             true,
+            auth_epoch_provider,
         )
     }
 
     #[cfg(test)]
     pub fn spawn_to_path(path: PathBuf, debounce: Duration, store: PlayerStateStore) -> Self {
-        Self::spawn_internal(path, debounce, store, false)
+        Self::spawn_to_path_with_epoch(path, debounce, store, Arc::new(|| 0))
+    }
+
+    #[cfg(test)]
+    pub fn spawn_to_path_with_epoch(
+        path: PathBuf,
+        debounce: Duration,
+        store: PlayerStateStore,
+        auth_epoch_provider: EpochProvider,
+    ) -> Self {
+        Self::spawn_internal(path, debounce, store, false, auth_epoch_provider)
     }
 
     fn spawn_internal(
@@ -52,9 +68,15 @@ impl ConfigSaver {
         debounce: Duration,
         store: PlayerStateStore,
         sync_vault_enabled: bool,
+        auth_epoch_provider: EpochProvider,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<SaveRequest>(SAVE_QUEUE_CAPACITY);
         let seq = Arc::new(AtomicU64::new(0));
+        let latest_debounced: Arc<Mutex<Option<(u64, AppConfig)>>> = Arc::new(Mutex::new(None));
+        let debounce_notify = Arc::new(Notify::new());
+        let slot_worker = latest_debounced.clone();
+        let notify_worker = debounce_notify.clone();
+
         tokio::spawn(async move {
             let mut last_persisted_rev: u64 = 0;
             let mut pending: Option<(u64, AppConfig)> = None;
@@ -66,35 +88,19 @@ impl ConfigSaver {
                 tokio::select! {
                     biased;
                     maybe_req = rx.recv() => {
+                        if let Some((rev, snap)) = take_newer_debounced(&slot_worker, last_persisted_rev, pending.as_ref().map(|(r, _)| *r)) {
+                            pending = Some((rev, snap));
+                        }
                         let Some(req) = maybe_req else {
                             if let Some((rev, snap)) = pending.take() {
                                 if rev > last_persisted_rev {
-                                    let _ = persist_snapshot(&path, snap, false, sync_vault_enabled).await;
+                                    let _ = persist_snapshot(&path, snap, false, sync_vault_enabled, None, &auth_epoch_provider).await;
                                 }
                             }
                             break;
                         };
                         match req {
-                            SaveRequest::Debounced { rev, snapshot } => {
-                                if rev > last_persisted_rev
-                                    && pending.as_ref().is_none_or(|(p_rev, _)| rev > *p_rev)
-                                {
-                                    pending = Some((rev, snapshot));
-                                    if !debounce.is_zero() {
-                                        debounce_sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
-                                        debounce_active = true;
-                                    } else if let Some((r, snap)) = pending.take() {
-                                        match persist_snapshot(&path, snap, false, sync_vault_enabled).await {
-                                            Ok(()) => last_persisted_rev = r,
-                                            Err(e) => {
-                                                tracing::warn!(error = %e, "Failed to persist config asynchronously");
-                                                store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            SaveRequest::Immediate { rev, snapshot, sync_vault, ack } => {
+                            SaveRequest::Immediate { rev, snapshot, sync_vault, expected_auth_epoch, ack } => {
                                 debounce_active = false;
                                 if rev <= last_persisted_rev {
                                     let _ = ack.send(Ok(()));
@@ -104,7 +110,14 @@ impl ConfigSaver {
                                 if pending.as_ref().is_some_and(|(p_rev, _)| *p_rev <= rev) {
                                     pending = None;
                                 }
-                                let res = persist_snapshot(&path, snapshot, sync_vault, sync_vault_enabled).await;
+                                let res = persist_snapshot(
+                                    &path,
+                                    snapshot,
+                                    sync_vault,
+                                    sync_vault_enabled,
+                                    expected_auth_epoch,
+                                    &auth_epoch_provider,
+                                ).await;
                                 if res.is_ok() {
                                     last_persisted_rev = rev;
                                 }
@@ -121,7 +134,7 @@ impl ConfigSaver {
                                 }
                                 let res = if let Some((rev, snap)) = pending.take() {
                                     if rev > last_persisted_rev {
-                                        let r = persist_snapshot(&path, snap, false, sync_vault_enabled).await;
+                                        let r = persist_snapshot(&path, snap, false, sync_vault_enabled, None, &auth_epoch_provider).await;
                                         if r.is_ok() {
                                             last_persisted_rev = rev;
                                         }
@@ -136,11 +149,31 @@ impl ConfigSaver {
                             }
                         }
                     }
+                    _ = notify_worker.notified() => {
+                        if let Some((rev, snap)) = take_newer_debounced(&slot_worker, last_persisted_rev, pending.as_ref().map(|(r, _)| *r)) {
+                            pending = Some((rev, snap));
+                            if !debounce.is_zero() {
+                                debounce_sleep.as_mut().reset(tokio::time::Instant::now() + debounce);
+                                debounce_active = true;
+                            } else if let Some((r, snap)) = pending.take() {
+                                match persist_snapshot(&path, snap, false, sync_vault_enabled, None, &auth_epoch_provider).await {
+                                    Ok(()) => last_persisted_rev = r,
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "Failed to persist config asynchronously");
+                                        store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     _ = &mut debounce_sleep, if debounce_active => {
                         debounce_active = false;
+                        if let Some((rev, snap)) = take_newer_debounced(&slot_worker, last_persisted_rev, pending.as_ref().map(|(r, _)| *r)) {
+                            pending = Some((rev, snap));
+                        }
                         if let Some((rev, snap)) = pending.take() {
                             if rev > last_persisted_rev {
-                                match persist_snapshot(&path, snap, false, sync_vault_enabled).await {
+                                match persist_snapshot(&path, snap, false, sync_vault_enabled, None, &auth_epoch_provider).await {
                                     Ok(()) => last_persisted_rev = rev,
                                     Err(e) => {
                                         tracing::warn!(error = %e, "Failed to persist config asynchronously");
@@ -153,26 +186,48 @@ impl ConfigSaver {
                 }
             }
         });
-        Self { tx, seq }
+        Self {
+            tx,
+            seq,
+            latest_debounced,
+            debounce_notify,
+        }
     }
 
     pub fn schedule_save(&self, snapshot: AppConfig) -> u64 {
         let rev = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Err(err) = self.tx.try_send(SaveRequest::Debounced { rev, snapshot }) {
-            tracing::warn!(error = %err, "ConfigSaver queue full; debounced save dropped");
+        if let Ok(mut slot) = self.latest_debounced.lock() {
+            if slot.as_ref().is_none_or(|(cur_rev, _)| rev > *cur_rev) {
+                *slot = Some((rev, snapshot));
+            }
         }
+        self.debounce_notify.notify_one();
         rev
     }
 
     pub async fn save_now(&self, snapshot: AppConfig) -> Result<(), String> {
-        self.save_now_internal(snapshot, false).await
+        self.save_now_internal(snapshot, false, None).await
     }
 
     pub async fn save_now_with_vault(&self, snapshot: AppConfig) -> Result<(), String> {
-        self.save_now_internal(snapshot, true).await
+        self.save_now_internal(snapshot, true, None).await
     }
 
-    async fn save_now_internal(&self, snapshot: AppConfig, sync_vault: bool) -> Result<(), String> {
+    pub async fn save_now_with_vault_for_epoch(
+        &self,
+        snapshot: AppConfig,
+        expected_auth_epoch: u64,
+    ) -> Result<(), String> {
+        self.save_now_internal(snapshot, true, Some(expected_auth_epoch))
+            .await
+    }
+
+    async fn save_now_internal(
+        &self,
+        snapshot: AppConfig,
+        sync_vault: bool,
+        expected_auth_epoch: Option<u64>,
+    ) -> Result<(), String> {
         let rev = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
@@ -180,6 +235,7 @@ impl ConfigSaver {
                 rev,
                 snapshot,
                 sync_vault,
+                expected_auth_epoch,
                 ack: ack_tx,
             })
             .await
@@ -225,14 +281,51 @@ impl ConfigSaver {
     }
 }
 
+impl ConfigPersistence for ConfigSaver {
+    fn save_now_with_vault(&self, snapshot: AppConfig) -> PersistFuture {
+        let saver = self.clone();
+        Box::pin(async move { saver.save_now_with_vault(snapshot).await })
+    }
+}
+
+fn take_newer_debounced(
+    slot: &Arc<Mutex<Option<(u64, AppConfig)>>>,
+    last_persisted_rev: u64,
+    current_pending_rev: Option<u64>,
+) -> Option<(u64, AppConfig)> {
+    let mut guard = slot.lock().ok()?;
+    let (rev, snap) = guard.take()?;
+    let min_rev = current_pending_rev
+        .unwrap_or(last_persisted_rev)
+        .max(last_persisted_rev);
+    if rev > min_rev {
+        Some((rev, snap))
+    } else {
+        None
+    }
+}
+
 async fn persist_snapshot(
     path: &std::path::Path,
     snapshot: AppConfig,
     sync_vault: bool,
     sync_vault_enabled: bool,
+    expected_auth_epoch: Option<u64>,
+    auth_epoch_provider: &EpochProvider,
 ) -> Result<(), String> {
+    if let Some(expected) = expected_auth_epoch {
+        if (auth_epoch_provider)() != expected {
+            return Err("Stale auth epoch; save aborted".to_string());
+        }
+    }
     let target = path.to_path_buf();
+    let epoch_check = auth_epoch_provider.clone();
     tokio::task::spawn_blocking(move || {
+        if let Some(expected) = expected_auth_epoch {
+            if (epoch_check)() != expected {
+                return Err("Stale auth epoch; save aborted".to_string());
+            }
+        }
         if sync_vault && sync_vault_enabled {
             ytmd_integrations::vault::sync_vault_secrets(&snapshot).map_err(|e| e.to_string())?;
         }
@@ -262,6 +355,62 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(160)).await;
         let loaded = AppConfig::load_from_path(&path).unwrap();
         assert_eq!(loaded.state.volume, 100);
+    }
+
+    #[tokio::test]
+    async fn config_saver_saturated_queue_never_drops_latest_debounced_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = PlayerStateStore::new(80, false);
+        let saver = ConfigSaver::spawn_to_path(path.clone(), Duration::from_millis(25), store);
+
+        // Exceed SAVE_QUEUE_CAPACITY (128) in a tight synchronous burst; latest-wins slot must keep rev 1000.
+        for i in 1..=1000u32 {
+            let mut cfg = AppConfig::default();
+            cfg.state.volume = if i == 1000 { 93 } else { (i % 90) as u8 };
+            saver.schedule_save(cfg);
+        }
+
+        saver.flush(None, Duration::from_secs(2)).await.unwrap();
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.state.volume, 93);
+    }
+
+    #[tokio::test]
+    async fn config_saver_rejects_stale_auth_epoch_on_a_logout_b_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = PlayerStateStore::new(80, false);
+        let live_epoch = Arc::new(AtomicU64::new(1));
+        let saver = ConfigSaver::spawn_to_path_with_epoch(
+            path.clone(),
+            Duration::from_millis(20),
+            store,
+            {
+                let e = live_epoch.clone();
+                Arc::new(move || e.load(Ordering::Acquire))
+            },
+        );
+
+        let mut cfg_b = AppConfig::default();
+        cfg_b.state.volume = 88;
+        live_epoch.store(3, Ordering::Release);
+        saver
+            .save_now_with_vault_for_epoch(cfg_b, 3)
+            .await
+            .unwrap();
+
+        // Late completion from login A (epoch 1) must be rejected by the writer without overwriting B.
+        let mut cfg_stale_a = AppConfig::default();
+        cfg_stale_a.state.volume = 11;
+        let err = saver
+            .save_now_with_vault_for_epoch(cfg_stale_a, 1)
+            .await
+            .unwrap_err();
+        assert!(err.contains("Stale auth epoch"));
+
+        let loaded = AppConfig::load_from_path(&path).unwrap();
+        assert_eq!(loaded.state.volume, 88);
     }
 
     #[tokio::test]

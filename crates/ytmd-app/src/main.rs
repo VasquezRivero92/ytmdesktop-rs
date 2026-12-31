@@ -71,6 +71,7 @@ fn main() -> Result<()> {
     ytmd_integrations::vault::hydrate_config_secrets(&mut initial_config);
     #[cfg(windows)]
     if AppConfig::default_config_path().exists() {
+        // Early startup migration: runs synchronously before ConfigSaver is spawned.
         if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&initial_config) {
             tracing::warn!(error = %e, "Failed initial vault config sync");
         }
@@ -136,11 +137,20 @@ fn main() -> Result<()> {
         rt.block_on(innertube.set_oauth_state(Some(state)));
     }
 
+    let config_saver = {
+        let _guard = rt.enter();
+        let it_epoch = innertube.clone();
+        config_saver::ConfigSaver::spawn_default_with_epoch(
+            store.clone(),
+            Arc::new(move || it_epoch.auth_epoch()),
+        )
+    };
     let integrations = IntegrationManager::new(
         store.clone(),
         cmd_tx.clone(),
         auth_prompt_tx,
         config.clone(),
+        Some(Arc::new(config_saver.clone())),
     );
 
     updates::check(rt.handle());
@@ -166,10 +176,6 @@ fn main() -> Result<()> {
     let ctrl_cmd_tx = cmd_tx.clone();
     let ctrl_store = store.clone();
     let ctrl_cfg = config.clone();
-    let config_saver = {
-        let _guard = rt.enter();
-        config_saver::ConfigSaver::spawn_default(store.clone())
-    };
     let ctrl_saver = config_saver.clone();
     rt.spawn(async move {
         controller::run_controller(

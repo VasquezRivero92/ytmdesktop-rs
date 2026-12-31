@@ -557,6 +557,16 @@ impl AppConfig {
     }
 }
 
+/// Boxed future returned by [`ConfigPersistence`].
+pub type PersistFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send>>;
+
+/// Abstraction for the single-writer config/vault persistence service so integration crates
+/// can persist updates without bypassing `ConfigSaver` ordering.
+pub trait ConfigPersistence: Send + Sync {
+    fn save_now_with_vault(&self, snapshot: AppConfig) -> PersistFuture;
+}
+
 fn quarantine_corrupt_config(path: &Path) -> Option<PathBuf> {
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

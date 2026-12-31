@@ -7,7 +7,9 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommandSender, PlayerStateStore};
+use ytmd_core::{
+    AppConfig, ConfigPersistence, PendingAuthRequest, PlayerCommandSender, PlayerStateStore,
+};
 
 pub struct CompanionServerHandle {
     task: JoinHandle<()>,
@@ -15,6 +17,7 @@ pub struct CompanionServerHandle {
 }
 
 impl CompanionServerHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         port: u16,
         allow_lan: bool,
@@ -23,12 +26,14 @@ impl CompanionServerHandle {
         cmd_tx: PlayerCommandSender,
         auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
         config: Arc<RwLock<AppConfig>>,
+        persistence: Option<Arc<dyn ConfigPersistence>>,
     ) -> Self {
         let shared = CompanionSharedState {
             store,
             cmd_tx,
             auth_prompt_tx,
             config,
+            persistence,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
             auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
             ws_permits: Arc::new(Semaphore::new(MAX_WS_CONNECTIONS)),

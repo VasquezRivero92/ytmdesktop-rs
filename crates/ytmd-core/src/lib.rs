@@ -9,10 +9,10 @@ pub use commands::{
     PlayerCommandSendError, PlayerCommandSender, PlayerEvent, UiNotification,
 };
 pub use config::{
-    AppConfig, AppearanceConfig, AuthConfig, CompanionAuthToken, EqualizerConfig, GeneralConfig,
-    IntegrationsConfig, LastFmConfig, ListenBrainzConfig, LyricsConfig, NetworkConfig,
-    PlaybackConfig, ShortcutsConfig, StateConfig, ThemePreset, TrayIconStyle, EQ_BAND_FREQS,
-    EQ_BAND_LABELS,
+    AppConfig, AppearanceConfig, AuthConfig, CompanionAuthToken, ConfigPersistence,
+    EqualizerConfig, GeneralConfig, IntegrationsConfig, LastFmConfig, ListenBrainzConfig,
+    LyricsConfig, NetworkConfig, PersistFuture, PlaybackConfig, ShortcutsConfig, StateConfig,
+    ThemePreset, TrayIconStyle, EQ_BAND_FREQS, EQ_BAND_LABELS,
 };
 pub use i18n::{strings, AppLanguage, UiStrings};
 pub use models::{
