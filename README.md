@@ -13,14 +13,14 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — **sin E
 
 Descarga la última versión desde [GitHub Releases](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest):
 
-- **`YoutubeMusicDesktop-Setup-4.0.1.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar).
-- **`ytmdesktop-4.0.1.exe`** — Ejecutable portable (sin instalación).
-- **`SHA256-4.0.1.txt`** — Sumas de verificación SHA-256 de los binarios.
+- **`YoutubeMusicDesktop-Setup-4.0.2.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
+- **`ytmdesktop-4.0.2.exe`** — Ejecutable portable (sin instalación).
+- **`SHA256-4.0.2.txt`** — Sumas de verificación SHA-256 de los binarios.
 
 Para verificar la integridad en PowerShell:
 
 ```powershell
-Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.1.exe -Algorithm SHA256
+Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.2.exe -Algorithm SHA256
 ```
 
 ---
@@ -38,6 +38,10 @@ Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.1.exe -Algorithm SHA256
 ---
 
 ## Novedades de la serie 4.0
+
+### Versión 4.0.2
+- **Actualizaciones firmadas vía GitHub Releases:** el cliente de actualizaciones ahora sigue redirecciones HTTPS (necesarias para descargar desde GitHub Releases) manteniendo la verificación criptográfica Ed25519 + SHA-256.
+- Nuevo script [`tools/publish-release.ps1`](tools/publish-release.ps1) para compilar con el canal activo, firmar `release.json` y publicar el release automáticamente.
 
 ### Versión 4.0.1
 - Sincronización de versión de la aplicación y del instalador nativo (`4.0.1`) y publicación oficial en GitHub Releases con verificación SHA-256.
@@ -156,14 +160,18 @@ node tests/remote.mjs
 
 El canal de actualización queda desactivado salvo que se definan al compilar:
 
-- `YTMD_RELEASE_MANIFEST`: URL HTTPS directa (sin redirecciones) del manifiesto JSON (`version`, `url`, `sha256`, `signature`).
+- `YTMD_RELEASE_MANIFEST`: URL HTTPS del manifiesto JSON (`version`, `url`, `sha256`, `signature`). En este repositorio: `https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest/download/release.json`.
 - `YTMD_ED25519_PUBLIC_KEY`: clave pública Ed25519 de 32 bytes en hexadecimal.
 
-Para firmar un manifiesto con tu clave privada Ed25519 PKCS#8 en formato DER (manteniendo siempre la clave privada fuera del repositorio):
+Para publicar una nueva versión ya firmada (manteniendo siempre la clave privada fuera del repositorio, en `%USERPROFILE%\.ytmd-release-keys\`):
 
-```powershell
-cargo run --release --locked -p ytmd-app --example sign_release -- "X:\claves\publicacion.der" "https://github.com/VasquezRivero92/ytmdesktop-rs/releases/download/v4.0.1/YoutubeMusicDesktop-Setup-4.0.1.exe"
-```
+1. Actualiza la versión en `Cargo.toml` e `installer/Cargo.toml` y haz push a `main`.
+2. Ejecuta:
+   ```powershell
+   ./tools/publish-release.ps1
+   ```
+
+El script compila la aplicación y el instalador con el canal activo, firma `dist/release.json` y publica el nuevo GitHub Release. Las instalaciones existentes (`v4.0.2` en adelante) detectarán la nueva versión al iniciar o desde **Configuración → Acerca de → Buscar actualizaciones**, verificarán la firma y el SHA-256, y ofrecerán abrir el instalador.
 
 ---
 

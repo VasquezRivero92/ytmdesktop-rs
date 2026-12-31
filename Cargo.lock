@@ -6404,7 +6404,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-app"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -6429,7 +6429,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-audio"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -6442,7 +6442,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-core"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6459,7 +6459,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-innertube"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6482,7 +6482,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-integrations"
-version = "4.0.1"
+version = "4.0.2"
 dependencies = [
  "anyhow",
  "axum",

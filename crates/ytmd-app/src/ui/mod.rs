@@ -1,6 +1,6 @@
 pub mod auth_modal;
-mod compact;
 mod chrome;
+mod compact;
 mod discover;
 pub mod icons;
 mod listening;
@@ -952,7 +952,9 @@ impl eframe::App for YtmdApp {
     }
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.render(ctx);
-        if cfg!(windows) && !self.fullscreen && !self.miniplayer_open && !self.extras.immersive {chrome::resize(ctx);}
+        if cfg!(windows) && !self.fullscreen && !self.miniplayer_open && !self.extras.immersive {
+            chrome::resize(ctx);
+        }
     }
 }
 #[cfg(test)]
@@ -967,19 +969,19 @@ impl YtmdApp {
             self.hide_main_window(ctx);
         }
     }
-    fn hide_main_window(&mut self,_ctx:&egui::Context){
-            self.window_visible.store(false, Ordering::SeqCst);
-            #[cfg(not(windows))]
-            _ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            ytmd_integrations::taskbar::hide_window(self.hwnd);
-            self.watch_overlay_open = false;
-            self.video_player.stop();
-            if !self.miniplayer_open {
-                self.images.clear();
-            }
-            ytmd_integrations::taskbar::trim_working_set();
+    fn hide_main_window(&mut self, _ctx: &egui::Context) {
+        self.window_visible.store(false, Ordering::SeqCst);
+        #[cfg(not(windows))]
+        _ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ytmd_integrations::taskbar::hide_window(self.hwnd);
+        self.watch_overlay_open = false;
+        self.video_player.stop();
+        if !self.miniplayer_open {
+            self.images.clear();
+        }
+        ytmd_integrations::taskbar::trim_working_set();
     }
-    fn render(&mut self,ctx:&egui::Context){
+    fn render(&mut self, ctx: &egui::Context) {
         self.handle_close(ctx);
         if self.nav == NavPage::Settings {
             if let Ok(current) = self.config.try_read() {
@@ -1280,13 +1282,17 @@ impl YtmdApp {
                             .inner_margin(egui::Margin::symmetric(12, 8)),
                     )
                     .show(ctx, |ui| {
-                        let native=cfg!(windows)&&!self.fullscreen;
+                        let native = cfg!(windows) && !self.fullscreen;
                         if native {
-                            let (width,close)=chrome::controls(ui,&palette);
+                            let (width, close) = chrome::controls(ui, &palette);
                             if close {
-                                if self.local_config.general.hide_to_tray_on_close && self.tray.is_some(){
+                                if self.local_config.general.hide_to_tray_on_close
+                                    && self.tray.is_some()
+                                {
                                     self.hide_main_window(ctx);
-                                }else{ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                                } else {
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                             }
                             ui.set_max_width(width);
                         }

@@ -118,7 +118,9 @@ async fn offline_layouts() {
     for (width, height, name) in [
         (1180, 760, "inicio"),
         (820, 650, "compacta"),
-        (440, 610, "estrecha"),(340,510,"minima"),(1920,1000,"maximizada"),
+        (440, 610, "estrecha"),
+        (340, 510, "minima"),
+        (1920, 1000, "maximizada"),
         (1250, 780, "reproductor"),
         (1100, 720, "claro"),
         (590, 680, "cancion"),

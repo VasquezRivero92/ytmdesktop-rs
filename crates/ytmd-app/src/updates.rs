@@ -56,7 +56,7 @@ async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8
 async fn download(url: &str, key: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::limited(5))
         .timeout(Duration::from_secs(120))
         .build()?;
     let release: Release = serde_json::from_slice(&get(&client, url, 16384).await?)?;

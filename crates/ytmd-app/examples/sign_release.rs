@@ -2,6 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use ring::{
     digest,
+    rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
 fn hex(bytes: &[u8]) -> String {
@@ -29,9 +30,29 @@ fn manifest(key: &Ed25519KeyPair, url: &str, installer: &[u8]) -> Result<serde_j
 }
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let path = args
+    let first = args
         .next()
-        .context("Falta la ruta de la clave Ed25519 PKCS#8")?;
+        .context("Falta la ruta de la clave Ed25519 PKCS#8 o --generate-key")?;
+    if first == "--generate-key" {
+        let out = args
+            .next()
+            .context("Falta la ruta de salida para la clave privada .der")?;
+        let rng = SystemRandom::new();
+        let doc = Ed25519KeyPair::generate_pkcs8(&rng)
+            .map_err(|_| anyhow::anyhow!("No se pudo generar la clave Ed25519"))?;
+        let key = Ed25519KeyPair::from_pkcs8(doc.as_ref())
+            .map_err(|_| anyhow::anyhow!("Clave generada inválida"))?;
+        if let Some(parent) = std::path::Path::new(&out).parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut file = std::fs::File::create_new(&out)?;
+        std::io::Write::write_all(&mut file, doc.as_ref())?;
+        println!("{}", hex(key.public_key().as_ref()));
+        return Ok(());
+    }
+    let path = first;
     let url = args.next().context("Falta la URL del instalador")?;
     let key = Ed25519KeyPair::from_pkcs8(&std::fs::read(path)?)
         .map_err(|_| anyhow::anyhow!("Clave incompatible"))?;
