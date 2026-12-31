@@ -230,7 +230,8 @@ mod url_tests {
         let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(8, 4);
         let (auth_tx, _auth_rx) = tokio::sync::mpsc::channel(4);
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut mgr = IntegrationManager::new(store, cmd_tx, auth_tx, Arc::new(RwLock::new(cfg)), None);
+        let mut mgr =
+            IntegrationManager::new(store, cmd_tx, auth_tx, Arc::new(RwLock::new(cfg)), None);
         rt.block_on(mgr.sync_with_config());
         assert!(mgr.discord.is_none());
         assert!(mgr.lastfm.is_none());

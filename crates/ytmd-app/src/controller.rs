@@ -57,7 +57,10 @@ pub async fn run_controller(
                     if innertube_hook.auth_epoch() != epoch {
                         return;
                     }
-                    if let Err(e) = saver_hook.save_now_with_vault_for_epoch(snapshot, epoch).await {
+                    if let Err(e) = saver_hook
+                        .save_now_with_vault_for_epoch(snapshot, epoch)
+                        .await
+                    {
                         store_hook.emit(PlayerEvent::Error(format!(
                             "Error al guardar tokens OAuth renovados: {e}"
                         )));

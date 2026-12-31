@@ -395,10 +395,7 @@ mod tests {
         let mut cfg_b = AppConfig::default();
         cfg_b.state.volume = 88;
         live_epoch.store(3, Ordering::Release);
-        saver
-            .save_now_with_vault_for_epoch(cfg_b, 3)
-            .await
-            .unwrap();
+        saver.save_now_with_vault_for_epoch(cfg_b, 3).await.unwrap();
 
         // Late completion from login A (epoch 1) must be rejected by the writer without overwriting B.
         let mut cfg_stale_a = AppConfig::default();

@@ -967,10 +967,7 @@ mod tests {
     async fn try_promote_gapless_next_validates_identity_before_mutating() {
         let store = PlayerStateStore::new(80, false);
         store
-            .set_queue_items(
-                vec![make_item("A"), make_item("B"), make_item("A")],
-                0,
-            )
+            .set_queue_items(vec![make_item("A"), make_item("B"), make_item("A")], 0)
             .await;
         let rev_before = store.queue_revision();
 

@@ -1245,7 +1245,12 @@ mod tests {
             .unwrap();
         assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(mock.called.load(Ordering::Acquire));
-        assert!(config.read().await.integrations.companion_auth_tokens.is_empty());
+        assert!(config
+            .read()
+            .await
+            .integrations
+            .companion_auth_tokens
+            .is_empty());
 
         // Now succeed with a fresh code.
         mock.fail.store(false, Ordering::Release);
@@ -1271,6 +1276,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok_resp.status(), StatusCode::OK);
-        assert_eq!(config.read().await.integrations.companion_auth_tokens.len(), 1);
+        assert_eq!(
+            config.read().await.integrations.companion_auth_tokens.len(),
+            1
+        );
     }
 }
