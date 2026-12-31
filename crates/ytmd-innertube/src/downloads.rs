@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::USER_AGENT;
 use reqwest::Client;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -9,10 +10,40 @@ use tokio::io::AsyncWriteExt;
 use tracing::{info, warn};
 use ytmd_core::{DownloadedTrack, PlayerQueueItem};
 
+pub const MAX_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
+
 static INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static IN_FLIGHT_DOWNLOADS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 fn index_lock() -> &'static Mutex<()> {
     INDEX_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn in_flight_set() -> &'static Mutex<HashSet<String>> {
+    IN_FLIGHT_DOWNLOADS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct InFlightDownloadGuard {
+    video_id: String,
+}
+
+impl InFlightDownloadGuard {
+    fn acquire(video_id: &str) -> Result<Self> {
+        let mut set = in_flight_set().lock().unwrap_or_else(|e| e.into_inner());
+        if !set.insert(video_id.to_string()) {
+            anyhow::bail!("Download already in progress for {video_id}");
+        }
+        Ok(Self {
+            video_id: video_id.to_string(),
+        })
+    }
+}
+
+impl Drop for InFlightDownloadGuard {
+    fn drop(&mut self) {
+        let mut set = in_flight_set().lock().unwrap_or_else(|e| e.into_inner());
+        set.remove(&self.video_id);
+    }
 }
 
 pub struct DownloadManager {
@@ -28,6 +59,10 @@ impl DownloadManager {
         self.dir.join("downloads_index.json")
     }
 
+    fn index_backup_path(&self) -> PathBuf {
+        self.dir.join("downloads_index.json.bak")
+    }
+
     pub fn list(&self) -> Vec<DownloadedTrack> {
         let _guard = index_lock().lock().unwrap_or_else(|e| e.into_inner());
         self.load_index_locked()
@@ -35,26 +70,34 @@ impl DownloadManager {
 
     fn load_index_locked(&self) -> Vec<DownloadedTrack> {
         let path = self.index_path();
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(_) => return Vec::new(),
-        };
-        match serde_json::from_str::<Vec<DownloadedTrack>>(&raw) {
-            Ok(mut tracks) => {
-                tracks.retain(|t| Path::new(&t.file_path).exists());
-                tracks
-            }
-            Err(e) => {
-                let ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let quarantined = self.dir.join(format!("downloads_index.corrupt.{ts}.json"));
-                let _ = std::fs::rename(&path, &quarantined);
-                warn!(error = %e, "Corrupt downloads_index.json quarantined");
-                Vec::new()
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            match serde_json::from_str::<Vec<DownloadedTrack>>(&raw) {
+                Ok(mut tracks) => {
+                    tracks.retain(|t| Path::new(&t.file_path).exists());
+                    return tracks;
+                }
+                Err(e) => {
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let quarantined = self.dir.join(format!("downloads_index.corrupt.{ts}.json"));
+                    let _ = std::fs::rename(&path, &quarantined);
+                    warn!(error = %e, "Corrupt downloads_index.json quarantined");
+                }
             }
         }
+
+        let backup = self.index_backup_path();
+        if let Ok(raw_bak) = std::fs::read_to_string(&backup) {
+            if let Ok(mut tracks) = serde_json::from_str::<Vec<DownloadedTrack>>(&raw_bak) {
+                tracks.retain(|t| Path::new(&t.file_path).exists());
+                let _ = std::fs::rename(&backup, &path);
+                warn!("Recovered downloads_index.json from backup");
+                return tracks;
+            }
+        }
+        Vec::new()
     }
 
     pub fn local_path(&self, video_id: &str) -> Option<PathBuf> {
@@ -80,12 +123,10 @@ impl DownloadManager {
         }
 
         let target = self.index_path();
-        let backup = self.dir.join(format!(
-            "downloads_index.{}.{nonce:016x}.bak",
-            std::process::id()
-        ));
+        let backup = self.index_backup_path();
         let had_target = target.exists();
         if had_target {
+            let _ = std::fs::remove_file(&backup);
             if let Err(e) = std::fs::rename(&target, &backup) {
                 let _ = std::fs::remove_file(&temp_path);
                 return Err(e).context("Failed staging previous downloads index");
@@ -149,6 +190,7 @@ impl DownloadManager {
         mime_type: &str,
         user_agent: &str,
     ) -> Result<DownloadedTrack> {
+        let _in_flight = InFlightDownloadGuard::acquire(video_id)?;
         std::fs::create_dir_all(&self.dir)?;
 
         let ext = if mime_type.contains("webm") {
@@ -192,6 +234,11 @@ impl DownloadManager {
                             .with_context(|| format!("Failed writing {}", temp_dest.display()));
                     }
                     total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                    if total_bytes > MAX_DOWNLOAD_BYTES {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&temp_dest).await;
+                        anyhow::bail!("Download exceeded size limit ({MAX_DOWNLOAD_BYTES} bytes)");
+                    }
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&temp_dest).await;
@@ -411,6 +458,76 @@ mod tests {
             b"original_good_bytes"
         );
         assert_eq!(dm.reconcile_orphans(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_index_recovers_from_backup_after_crash_between_renames() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytmd_test_dl_bak_{}_{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("track_bak.m4a");
+        std::fs::write(&file_path, b"audio_data").unwrap();
+
+        let dm = DownloadManager::new(dir.clone());
+        let tracks = vec![DownloadedTrack {
+            video_id: "vid_bak".to_string(),
+            title: "Recovered".to_string(),
+            author: "Artist".to_string(),
+            album: None,
+            duration_seconds: 120,
+            thumbnail_url: None,
+            file_path: file_path.to_string_lossy().to_string(),
+            file_size_bytes: 10,
+            downloaded_at: 1,
+        }];
+        std::fs::write(
+            dm.index_backup_path(),
+            serde_json::to_string_pretty(&tracks).unwrap(),
+        )
+        .unwrap();
+
+        let listed = dm.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].video_id, "vid_bak");
+        assert!(dm.index_path().exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn in_flight_guard_deduplicates_concurrent_video_id() {
+        let g1 = InFlightDownloadGuard::acquire("vid_dup_test").unwrap();
+        assert!(InFlightDownloadGuard::acquire("vid_dup_test").is_err());
+        let g2 = InFlightDownloadGuard::acquire("vid_other_test").unwrap();
+        drop(g1);
+        let g3 = InFlightDownloadGuard::acquire("vid_dup_test").unwrap();
+        drop(g2);
+        drop(g3);
+    }
+
+    #[test]
+    fn reconcile_orphans_removes_only_part_files_preserving_other_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytmd_test_dl_part_{}_{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part_file = dir.join("temp.m4a.123.part");
+        let audio_file = dir.join("good.m4a");
+        let note_file = dir.join("notes.txt");
+        std::fs::write(&part_file, b"partial").unwrap();
+        std::fs::write(&audio_file, b"good").unwrap();
+        std::fs::write(&note_file, b"keep").unwrap();
+
+        let dm = DownloadManager::new(dir.clone());
+        assert_eq!(dm.reconcile_orphans(), 1);
+        assert!(!part_file.exists());
+        assert!(audio_file.exists());
+        assert!(note_file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
