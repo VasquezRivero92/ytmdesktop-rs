@@ -12,12 +12,9 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
         38.
     };
     let origin = ui.cursor().min;
-    let left = (origin.x - 4.).max(4.);
-    let controls_right = left + 3. * step;
-    let drag = Rect::from_min_max(
-        pos2(controls_right + 1., 4.),
-        pos2(origin.x + width + 12., origin.y + height + 7.),
-    );
+    let right_edge = origin.x + width + 8.;
+    let left = (right_edge - 3. * step).max(origin.x);
+    let drag = Rect::from_min_max(pos2(4., 4.), pos2(left - 1., origin.y + height + 7.));
     let response = ui.interact(drag, ui.id().with("window-drag"), Sense::click_and_drag());
     if response.double_clicked() {
         ui.ctx().send_viewport_cmd(Cmd::Maximized(!max));
@@ -35,7 +32,7 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
             painter.rect_filled(
                 r.shrink(1.),
                 6.,
-                if i == 0 {
+                if i == 2 {
                     Color32::from_rgb(205, 34, 54)
                 } else {
                     p.bg_hover
@@ -44,7 +41,7 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
         }
         let stroke = Stroke::new(
             1.2_f32,
-            if hot && i == 0 {
+            if hot && i == 2 {
                 Color32::WHITE
             } else {
                 p.text_primary
@@ -52,9 +49,7 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
         );
         match i {
             0 => {
-                for dy in [-5., 5.] {
-                    painter.line_segment([c - vec2(5., dy), c + vec2(5., dy)], stroke);
-                }
+                painter.line_segment([c - vec2(5., 0.), c + vec2(5., 0.)], stroke);
             }
             1 => {
                 let size = if max { 8. } else { 10. };
@@ -73,29 +68,31 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
                 );
             }
             _ => {
-                painter.line_segment([c - vec2(5., 0.), c + vec2(5., 0.)], stroke);
+                for dy in [-5., 5.] {
+                    painter.line_segment([c - vec2(5., dy), c + vec2(5., dy)], stroke);
+                }
             }
         }
         let label = match (i, en, max) {
-            (0, true, _) => "Close",
-            (0, false, _) => "Cerrar",
+            (0, true, _) => "Minimize",
+            (0, false, _) => "Minimizar",
             (1, true, true) => "Restore",
             (1, false, true) => "Restaurar",
             (1, true, false) => "Maximize",
             (1, false, false) => "Maximizar",
-            (_, true, _) => "Minimize",
-            _ => "Minimizar",
+            (_, true, _) => "Close",
+            _ => "Cerrar",
         };
         hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
         if hit.on_hover_text(label).clicked() {
             match i {
-                0 => close = true,
+                0 => ui.ctx().send_viewport_cmd(Cmd::Minimized(true)),
                 1 => ui.ctx().send_viewport_cmd(Cmd::Maximized(!max)),
-                _ => ui.ctx().send_viewport_cmd(Cmd::Minimized(true)),
+                _ => close = true,
             }
         }
     }
-    ((controls_right - origin.x + 8.).max(0.), close)
+    ((left - origin.x - 8.).max(120.), close)
 }
 
 pub fn resize(ctx: &egui::Context) {

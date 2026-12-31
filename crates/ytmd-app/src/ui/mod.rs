@@ -1304,9 +1304,8 @@ impl YtmdApp {
                     )
                     .show(ctx, |ui| {
                         let native = cfg!(windows) && !self.fullscreen;
-                        let mut offset_x = 0.0_f32;
                         if native {
-                            let (reserved, close) = chrome::controls(ui, &palette);
+                            let (width, close) = chrome::controls(ui, &palette);
                             if close {
                                 if self.local_config.general.hide_to_tray_on_close
                                     && self.tray.is_some()
@@ -1316,37 +1315,25 @@ impl YtmdApp {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
-                            offset_x = reserved;
+                            ui.set_max_width(width);
                         }
-                        let bar_w = (ui.available_width() - offset_x).max(120.0);
+                        let bar_w = ui.available_width();
                         if bar_w < 985. {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 0.0;
-                                if offset_x > 0.0 {
-                                    ui.add_space(offset_x);
-                                }
-                                compact::header(
-                                    ui,
-                                    &palette,
-                                    &mut self.nav,
-                                    &mut self.views.search_query,
-                                    &mut trigger_top_search,
-                                    &mut trigger_nav_back,
-                                    &mut trigger_top_miniplayer,
-                                    &mut trigger_top_refresh,
-                                );
-                            });
+                            compact::header(
+                                ui,
+                                &palette,
+                                &mut self.nav,
+                                &mut self.views.search_query,
+                                &mut trigger_top_search,
+                                &mut trigger_nav_back,
+                                &mut trigger_top_miniplayer,
+                                &mut trigger_top_refresh,
+                            );
                             return;
                         }
                         let bar_h = 38.0;
-                        let (full_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), bar_h),
-                            egui::Sense::hover(),
-                        );
-                        let bar_rect = egui::Rect::from_min_max(
-                            egui::pos2(full_rect.left() + offset_x, full_rect.top()),
-                            full_rect.max,
-                        );
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, bar_h), egui::Sense::hover());
 
                         let left_w = 270.0_f32.min(bar_w * 0.30);
                         let right_w = 270.0_f32.min(bar_w * 0.32);
