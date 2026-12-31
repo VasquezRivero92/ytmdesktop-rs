@@ -17,6 +17,8 @@ const PROXY_CHUNK_BYTES: u64 = 1024 * 1024;
 const MAX_PROXY_CONNECTIONS: usize = 8;
 const MAX_PROXY_HEADERS: usize = 32;
 const MAX_PROXY_HEADER_LINE_BYTES: usize = 4096;
+const MAX_PROXY_TOTAL_HEADER_BYTES: usize = 32 * 1024;
+const PROXY_HEADER_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Parse an HTTP `Range: bytes=...` header value against `total_len`.
 /// Returns `Some((start, end_inclusive))` if satisfiable, or `None` if invalid/unsatisfiable.
@@ -70,6 +72,7 @@ struct RangeProxy {
     stop: Arc<AtomicBool>,
     active_conns: Arc<AtomicUsize>,
     listener_handle: Option<std::thread::JoinHandle<()>>,
+    worker_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl RangeProxy {
@@ -113,6 +116,9 @@ impl RangeProxy {
         let stop_loop = proxy_stop.clone();
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active_loop = active_conns.clone();
+        let worker_handles: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let workers_loop = worker_handles.clone();
 
         let listener_handle = std::thread::Builder::new()
             .name("ytmd-video-proxy".into())
@@ -134,12 +140,18 @@ impl RangeProxy {
                             let s1 = stop_loop.clone();
                             let s2 = parent_stop.clone();
                             let guard = ProxyConnGuard(active_loop.clone());
-                            let _ = std::thread::Builder::new()
+                            if let Ok(handle) = std::thread::Builder::new()
                                 .name("ytmd-video-proxy-conn".into())
                                 .spawn(move || {
                                     let _guard = guard;
                                     handle_proxy_conn(stream, f, fc, total_len, s1, s2);
-                                });
+                                })
+                            {
+                                if let Ok(mut list) = workers_loop.lock() {
+                                    list.retain(|h| !h.is_finished());
+                                    list.push(handle);
+                                }
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(10));
@@ -155,6 +167,7 @@ impl RangeProxy {
             stop: proxy_stop,
             active_conns,
             listener_handle: Some(listener_handle),
+            worker_handles,
         })
     }
 
@@ -170,7 +183,78 @@ impl Drop for RangeProxy {
         if let Some(handle) = self.listener_handle.take() {
             let _ = handle.join();
         }
+        let handles = if let Ok(mut list) = self.worker_handles.lock() {
+            std::mem::take(&mut *list)
+        } else {
+            Vec::new()
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
         let _ = &self.active_conns;
+    }
+}
+
+enum BoundedLine {
+    Ok(String),
+    Eof,
+    TooLarge,
+    TimedOut,
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    deadline: Instant,
+    proxy_stop: &AtomicBool,
+    parent_stop: &AtomicBool,
+) -> BoundedLine {
+    let mut buf = Vec::with_capacity(max_bytes.min(512));
+    loop {
+        if proxy_stop.load(Ordering::Relaxed)
+            || parent_stop.load(Ordering::Relaxed)
+            || Instant::now() >= deadline
+        {
+            return BoundedLine::TimedOut;
+        }
+        match reader.fill_buf() {
+            Ok([]) => {
+                if buf.is_empty() {
+                    return BoundedLine::Eof;
+                }
+                return BoundedLine::Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(avail) => {
+                if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+                    let take = nl_pos + 1;
+                    if buf.len() + take > max_bytes {
+                        reader.consume(take);
+                        return BoundedLine::TooLarge;
+                    }
+                    buf.extend_from_slice(&avail[..take]);
+                    reader.consume(take);
+                    return BoundedLine::Ok(String::from_utf8_lossy(&buf).into_owned());
+                }
+                let avail_len = avail.len();
+                if buf.len() + avail_len > max_bytes {
+                    reader.consume(avail_len);
+                    return BoundedLine::TooLarge;
+                }
+                buf.extend_from_slice(avail);
+                reader.consume(avail_len);
+            }
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return BoundedLine::Eof,
+        }
     }
 }
 
@@ -183,59 +267,93 @@ fn handle_proxy_conn<F: RangeFetcher>(
     parent_stop: Arc<AtomicBool>,
 ) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
     let mut method = String::new();
     let mut path = String::new();
     let mut range_header: Option<String> = None;
     let mut header_too_large = false;
+    let mut header_timed_out = false;
+    let deadline = Instant::now() + PROXY_HEADER_DEADLINE;
 
     {
         let mut reader = BufReader::new(&stream);
-        let mut first_line = String::new();
-        if reader
-            .read_line(&mut first_line)
-            .ok()
-            .filter(|&n| n > 0 && n <= MAX_PROXY_HEADER_LINE_BYTES)
-            .is_none()
-        {
-            return;
-        }
-        let mut parts = first_line.split_whitespace();
-        if let Some(m) = parts.next() {
-            method = m.to_ascii_uppercase();
-        }
-        if let Some(p) = parts.next() {
-            path = p.to_string();
-        }
-        let mut header_count = 0usize;
-        loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if n > MAX_PROXY_HEADER_LINE_BYTES {
+        let first_line = match read_bounded_line(
+            &mut reader,
+            MAX_PROXY_HEADER_LINE_BYTES,
+            deadline,
+            &proxy_stop,
+            &parent_stop,
+        ) {
+            BoundedLine::Ok(line) if !line.trim().is_empty() => line,
+            BoundedLine::TooLarge => {
+                header_too_large = true;
+                String::new()
+            }
+            BoundedLine::TimedOut => {
+                header_timed_out = true;
+                String::new()
+            }
+            BoundedLine::Ok(_) | BoundedLine::Eof => return,
+        };
+
+        if !header_too_large && !header_timed_out {
+            let mut total_header_bytes = first_line.len();
+            let mut parts = first_line.split_whitespace();
+            if let Some(m) = parts.next() {
+                method = m.to_ascii_uppercase();
+            }
+            if let Some(p) = parts.next() {
+                path = p.to_string();
+            }
+            let mut header_count = 0usize;
+            loop {
+                match read_bounded_line(
+                    &mut reader,
+                    MAX_PROXY_HEADER_LINE_BYTES,
+                    deadline,
+                    &proxy_stop,
+                    &parent_stop,
+                ) {
+                    BoundedLine::Eof => break,
+                    BoundedLine::TooLarge => {
                         header_too_large = true;
                         break;
                     }
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
+                    BoundedLine::TimedOut => {
+                        header_timed_out = true;
                         break;
                     }
-                    header_count += 1;
-                    if header_count > MAX_PROXY_HEADERS {
-                        header_too_large = true;
-                        break;
-                    }
-                    if let Some((name, val)) = trimmed.split_once(':') {
-                        if name.trim().eq_ignore_ascii_case("range") {
-                            range_header = Some(val.trim().to_string());
+                    BoundedLine::Ok(line) => {
+                        total_header_bytes = total_header_bytes.saturating_add(line.len());
+                        if total_header_bytes > MAX_PROXY_TOTAL_HEADER_BYTES {
+                            header_too_large = true;
+                            break;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        header_count += 1;
+                        if header_count > MAX_PROXY_HEADERS {
+                            header_too_large = true;
+                            break;
+                        }
+                        if let Some((name, val)) = trimmed.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("range") {
+                                range_header = Some(val.trim().to_string());
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    if header_timed_out {
+        let _ = stream.write_all(b"HTTP/1.1 408 Request Timeout\r\nConnection: close\r\n\r\n");
+        return;
     }
 
     if header_too_large {
@@ -955,6 +1073,53 @@ mod tests {
         }
         assert_eq!(proxy.active_connections(), 0);
         stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn range_proxy_rejects_unterminated_oversized_line_before_allocation() {
+        let payload = vec![0x33u8; 300_000];
+        let fetcher = Arc::new(MockFetcher { data: payload });
+        let stop = Arc::new(AtomicBool::new(false));
+        let proxy = RangeProxy::start_with_fetcher(fetcher, stop.clone()).unwrap();
+        let addr = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/video")
+            .unwrap();
+
+        let mut sock = TcpStream::connect(addr).unwrap();
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let oversized = vec![b'A'; 64 * 1024];
+        let _ = sock.write_all(&oversized);
+        let mut resp = String::new();
+        let _ = sock.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 431"), "{resp}");
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn range_proxy_100_rapid_start_drop_cycles_leave_zero_orphan_workers() {
+        let payload = vec![0x44u8; 300_000];
+        let fetcher = Arc::new(MockFetcher { data: payload });
+        let stop = Arc::new(AtomicBool::new(false));
+        for _ in 0..100 {
+            let proxy = RangeProxy::start_with_fetcher(fetcher.clone(), stop.clone()).unwrap();
+            let addr = proxy
+                .local_url
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/video")
+                .unwrap()
+                .to_string();
+            let mut sock = TcpStream::connect(&addr).unwrap();
+            sock.write_all(b"HEAD /video HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(resp.starts_with("HTTP/1.1 200"));
+            drop(proxy);
+        }
     }
 
     #[test]
