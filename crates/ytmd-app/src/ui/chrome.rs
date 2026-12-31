@@ -92,7 +92,7 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
             }
         }
     }
-    ((left - origin.x - 8.).max(120.), close)
+    ((left - origin.x - 10.).max(120.), close)
 }
 
 pub fn resize(ctx: &egui::Context) {

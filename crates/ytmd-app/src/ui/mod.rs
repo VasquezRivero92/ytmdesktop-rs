@@ -1304,6 +1304,7 @@ impl YtmdApp {
                     )
                     .show(ctx, |ui| {
                         let native = cfg!(windows) && !self.fullscreen;
+                        let mut bar_w = ui.available_width();
                         if native {
                             let (width, close) = chrome::controls(ui, &palette);
                             if close {
@@ -1315,20 +1316,23 @@ impl YtmdApp {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                             }
-                            ui.set_max_width(width);
+                            bar_w = width;
                         }
-                        let bar_w = ui.available_width();
                         if bar_w < 985. {
-                            compact::header(
-                                ui,
-                                &palette,
-                                &mut self.nav,
-                                &mut self.views.search_query,
-                                &mut trigger_top_search,
-                                &mut trigger_nav_back,
-                                &mut trigger_top_miniplayer,
-                                &mut trigger_top_refresh,
-                            );
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(bar_w, 30.0), egui::Sense::hover());
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                compact::header(
+                                    ui,
+                                    &palette,
+                                    &mut self.nav,
+                                    &mut self.views.search_query,
+                                    &mut trigger_top_search,
+                                    &mut trigger_nav_back,
+                                    &mut trigger_top_miniplayer,
+                                    &mut trigger_top_refresh,
+                                );
+                            });
                             return;
                         }
                         let bar_h = 38.0;
