@@ -379,6 +379,10 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
             }
         }
 
+        if !sample.is_finite() {
+            sample = 0.0;
+        }
+
         let ch = self.cur_channel;
         if self.eq_enabled {
             let st = &mut self.states[ch];
@@ -399,6 +403,9 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
         // Soft limiter to prevent digital clipping only when DSP processing can boost gain
         if (self.eq_enabled || self.normalize_enabled) && sample.abs() > 0.92 {
             sample = sample.tanh();
+        }
+        if !sample.is_finite() {
+            sample = 0.0;
         }
 
         // Feed mono mix to visualizer
@@ -605,5 +612,170 @@ mod tests {
 
         let count = dsp.by_ref().take(4096).count();
         assert_eq!(count, 4096);
+    }
+
+    #[test]
+    fn dsp_sanitizes_nan_inf_and_recovers_filter_state() {
+        struct PoisonThenSine {
+            idx: usize,
+        }
+        impl Iterator for PoisonThenSine {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                let i = self.idx;
+                self.idx += 1;
+                match i {
+                    0 => Some(f32::NAN),
+                    1 => Some(f32::INFINITY),
+                    2 => Some(f32::NEG_INFINITY),
+                    3..=4099 => Some((2.0 * PI * 1000.0 * (i as f32 / 48_000.0)).sin() * 0.25),
+                    _ => None,
+                }
+            }
+        }
+        impl Source for PoisonThenSine {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let shared = SharedDsp::new();
+        shared.set_equalizer(true, [4.0; 10]);
+        shared.set_normalize(true);
+        let dsp = DspSource::new(PoisonThenSine { idx: 0 }, shared);
+        let out: Vec<f32> = dsp.collect();
+        assert_eq!(out.len(), 4100);
+        assert!(out.iter().all(|s| s.is_finite()));
+        assert!(out[1000..].iter().any(|&s| s.abs() > 0.05));
+    }
+
+    #[test]
+    fn dsp_preserves_stereo_channel_isolation() {
+        struct LeftOnlySine {
+            idx: usize,
+            frames: usize,
+        }
+        impl Iterator for LeftOnlySine {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                if self.idx >= self.frames * 2 {
+                    return None;
+                }
+                let frame = self.idx / 2;
+                let ch = self.idx % 2;
+                self.idx += 1;
+                if ch == 0 {
+                    Some((2.0 * PI * 1000.0 * (frame as f32 / 48_000.0)).sin() * 0.4)
+                } else {
+                    Some(0.0)
+                }
+            }
+        }
+        impl Source for LeftOnlySine {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                2
+            }
+            fn sample_rate(&self) -> u32 {
+                48_000
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let shared = SharedDsp::new();
+        shared.set_equalizer(true, [6.0; 10]);
+        let dsp = DspSource::new(
+            LeftOnlySine {
+                idx: 0,
+                frames: 4096,
+            },
+            shared,
+        );
+        let out: Vec<f32> = dsp.collect();
+        for (i, &s) in out.iter().enumerate() {
+            if i % 2 == 1 {
+                assert!(
+                    s.abs() < 1e-6,
+                    "right channel leaked non-zero sample {s} at {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dsp_eq_band_gain_matches_target_within_tolerance() {
+        // 1 kHz is EQ_BAND_FREQS[5]; boost it by +6 dB and verify RMS gain matches within ±1.0 dB.
+        let mut bands = [0.0; 10];
+        bands[5] = 6.0;
+
+        struct ScaledSine {
+            freq: f32,
+            rate: u32,
+            idx: usize,
+            total: usize,
+        }
+        impl Iterator for ScaledSine {
+            type Item = f32;
+            fn next(&mut self) -> Option<f32> {
+                if self.idx >= self.total {
+                    return None;
+                }
+                let t = self.idx as f32 / self.rate as f32;
+                self.idx += 1;
+                Some((2.0 * PI * self.freq * t).sin() * 0.15)
+            }
+        }
+        impl Source for ScaledSine {
+            fn current_frame_len(&self) -> Option<usize> {
+                None
+            }
+            fn channels(&self) -> u16 {
+                1
+            }
+            fn sample_rate(&self) -> u32 {
+                self.rate
+            }
+            fn total_duration(&self) -> Option<Duration> {
+                None
+            }
+        }
+
+        let make_sine = || ScaledSine {
+            freq: EQ_BAND_FREQS[5],
+            rate: 48_000,
+            idx: 0,
+            total: 9600,
+        };
+
+        let ref_samples: Vec<f32> = make_sine().collect();
+        let shared = SharedDsp::new();
+        shared.set_equalizer(true, bands);
+        let eq_samples: Vec<f32> = DspSource::new(make_sine(), shared).collect();
+
+        // Measure steady-state RMS in the second half to skip biquad transient.
+        let rms = |slice: &[f32]| -> f32 {
+            let sum_sq: f32 = slice.iter().map(|s| s * s).sum();
+            (sum_sq / slice.len() as f32).sqrt()
+        };
+        let ref_rms = rms(&ref_samples[4800..]);
+        let eq_rms = rms(&eq_samples[4800..]);
+        let gain_db = 20.0 * (eq_rms / ref_rms).log10();
+        assert!(
+            (gain_db - 6.0).abs() < 1.0,
+            "expected ~+6.0 dB at 1 kHz, got {gain_db:.2} dB"
+        );
     }
 }

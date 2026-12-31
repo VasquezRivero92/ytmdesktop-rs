@@ -222,4 +222,56 @@ mod tests {
         println!("1000 tracks | full queue copy {copy:.3} us | shared state {shared:.3} us | egui CPU median {} us, p95 {} us",times[49],times[94]);
         assert_eq!(images.usage(), (0, 0, 0));
     }
+
+    #[tokio::test]
+    async fn playlist_10k_entries_and_100_minimize_restore_cycles_stay_responsive() {
+        use crate::ui::{theme, views};
+        use std::hint::black_box;
+        let store = ytmd_core::PlayerStateStore::new(80, false);
+        let items = (0..10_000)
+            .map(|i| ytmd_core::PlayerQueueItem {
+                video_id: format!("vid_{i}"),
+                title: format!("Pista 10k {i}"),
+                author: "Artista".into(),
+                duration: "3:30".into(),
+                duration_seconds: 210,
+                selected: false,
+                album: None,
+                album_id: None,
+                channel_id: None,
+                counterparts: None,
+                thumbnails: vec![],
+            })
+            .collect();
+        let state = store.set_queue_items(items, 500).await;
+        let ctx = egui::Context::default();
+        let palette =
+            theme::ThemePalette::from_preset(ytmd_core::ThemePreset::EditorialNoir, None, None);
+        let mut images =
+            crate::image_cache::ImageCache::new(tokio::runtime::Handle::current(), None);
+        let (tx, _rx) = ytmd_core::player_command_channel(16, 8);
+
+        for cycle in 0..100 {
+            // Alternate minimized (small rect) and restored (1180x760) viewport sizes.
+            let size = if cycle % 2 == 0 {
+                egui::vec2(1180., 760.)
+            } else {
+                egui::vec2(320., 180.)
+            };
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        views::render_queue(ui, &state, &palette, &mut images, &tx)
+                    });
+                },
+            );
+            assert!(!output.shapes.is_empty());
+            black_box(ctx.tessellate(output.shapes, output.pixels_per_point));
+        }
+        assert_eq!(images.usage(), (0, 0, 0));
+    }
 }
