@@ -65,7 +65,7 @@ pub async fn run_controller(
     let mut last_sleep_emitted_secs: Option<u64> = None;
     let mut last_keep_awake = false;
     let mut last_sponsor_skip_end: f64 = -1.0;
-    let mut last_recovered_video_id: Option<String> = None;
+    let mut recovery_budget = StreamRecoveryBudget::default();
     let mut last_saved_pos_secs: f64 = 0.0;
 
     let mut mix_check = Instant::now();
@@ -197,6 +197,7 @@ pub async fn run_controller(
                     }
                     PlayerCommand::Stop => {
                         pending = None;
+                        recovery_budget.reset_for_new_track();
                         audio.stop();
                         last_reported_pos = -1.0;
                         store.set_track_state(VideoState::Unknown).await;
@@ -280,7 +281,7 @@ pub async fn run_controller(
                     } => {
                         last_finished_handled = false;
                         last_reported_pos = -1.0;
-                        last_recovered_video_id = None;
+                        recovery_budget.reset_for_new_track();
                         ab_repeat = AbRepeat::default();
                         last_sponsor_skip_end = -1.0;
                         adaptive_fade = None;
@@ -313,6 +314,7 @@ pub async fn run_controller(
                             let playlist_id = store.get_state().await.playlist_id;
                             last_finished_handled = false;
                             last_reported_pos = -1.0;
+                            recovery_budget.reset_for_new_track();
                             ab_repeat = AbRepeat::default();
                             last_sponsor_skip_end = -1.0;
                             adaptive_fade = None;
@@ -852,7 +854,7 @@ pub async fn run_controller(
                                 ab_repeat = AbRepeat::default();
                                 last_sponsor_skip_end = -1.0;
                                 adaptive_fade = None;
-                                last_recovered_video_id = None;
+                                recovery_budget.reset_for_new_track();
                                 promoted_gapless = true;
 
                                 let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch, crossfade_secs, smart_mix_cfg) = {
@@ -905,8 +907,7 @@ pub async fn run_controller(
                     let is_buffering = store.track_state().await == VideoState::Buffering;
                     if is_expired_stream && (audio_st.has_track || is_buffering) {
                         if let Some(vid) = store.get_state().await.video_details.map(|v| v.id) {
-                            if last_recovered_video_id.as_deref() != Some(vid.as_str()) {
-                                last_recovered_video_id = Some(vid.clone());
+                            if recovery_budget.try_consume(Instant::now()) {
                                 let resume_pos = if audio_st.has_track && last_reported_pos > 1.0 {
                                     last_reported_pos
                                 } else {
@@ -1629,4 +1630,59 @@ fn spawn_next_prefetch_and_gapless(
             }
         }
     });
+}
+
+#[derive(Default)]
+struct StreamRecoveryBudget {
+    track_gen: u64,
+    attempts: u8,
+    last_attempt: Option<Instant>,
+}
+
+impl StreamRecoveryBudget {
+    const MAX_ATTEMPTS_PER_TRACK: u8 = 3;
+    const COOLDOWN: Duration = Duration::from_secs(2);
+
+    fn reset_for_new_track(&mut self) {
+        self.track_gen = self.track_gen.wrapping_add(1);
+        self.attempts = 0;
+        self.last_attempt = None;
+    }
+
+    fn try_consume(&mut self, now: Instant) -> bool {
+        if self.attempts >= Self::MAX_ATTEMPTS_PER_TRACK {
+            return false;
+        }
+        if let Some(prev) = self.last_attempt {
+            if now.duration_since(prev) < Self::COOLDOWN {
+                return false;
+            }
+        }
+        self.attempts += 1;
+        self.last_attempt = Some(now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_recovery_budget_enforces_per_generation_limit_and_cooldown() {
+        let mut budget = StreamRecoveryBudget::default();
+        let t0 = Instant::now();
+
+        assert!(budget.try_consume(t0));
+        // Cooldown blocks immediate retry.
+        assert!(!budget.try_consume(t0 + Duration::from_millis(500)));
+        assert!(budget.try_consume(t0 + Duration::from_secs(2)));
+        assert!(budget.try_consume(t0 + Duration::from_secs(4)));
+        // 4th attempt in the same generation is rejected.
+        assert!(!budget.try_consume(t0 + Duration::from_secs(10)));
+
+        // New track generation resets the budget.
+        budget.reset_for_new_track();
+        assert!(budget.try_consume(t0 + Duration::from_secs(10)));
+    }
 }

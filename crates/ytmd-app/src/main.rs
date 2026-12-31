@@ -250,6 +250,7 @@ fn main() -> Result<()> {
     }
     final_cfg.save()?;
     drop(final_cfg);
+    let _ = final_audio.shutdown();
     updates::install_if_requested()?;
 
     Ok(())

@@ -45,6 +45,19 @@ struct ActiveOutput {
     _stream: OutputStream,
     handle: OutputStreamHandle,
     device_name: Option<String>,
+    device_fingerprint: Option<String>,
+}
+
+fn device_fingerprint_for(dev: &rodio::cpal::Device, name: Option<&str>) -> Option<String> {
+    let base = name?;
+    match dev.default_output_config() {
+        Ok(cfg) => Some(format!(
+            "{base}|{}ch|{}hz",
+            cfg.channels(),
+            cfg.sample_rate().0
+        )),
+        Err(_) => Some(base.to_string()),
+    }
 }
 
 fn open_output_stream_validated(device_name: Option<&str>) -> Result<ActiveOutput> {
@@ -58,11 +71,13 @@ fn open_output_stream_validated(device_name: Option<&str>) -> Result<ActiveOutpu
                 let (stream, handle) = OutputStream::try_from_device(&dev)?;
                 // Validate that a Sink can actually be created on this output handle
                 let _probe = Sink::try_new(&handle)?;
+                let device_fingerprint = device_fingerprint_for(&dev, Some(target));
                 info!("Opened audio output device: {target}");
                 return Ok(ActiveOutput {
                     _stream: stream,
                     handle,
                     device_name: Some(target.to_string()),
+                    device_fingerprint,
                 });
             }
         }
@@ -71,9 +86,17 @@ fn open_output_stream_validated(device_name: Option<&str>) -> Result<ActiveOutpu
         ));
     }
 
+    let host = rodio::cpal::default_host();
+    let default_dev = host.default_output_device();
     let (stream, handle) = OutputStream::try_default()?;
     let _probe = Sink::try_new(&handle)?;
-    let actual_name = default_output_device_name();
+    let actual_name = default_dev
+        .as_ref()
+        .and_then(|d| d.name().ok())
+        .or_else(default_output_device_name);
+    let device_fingerprint = default_dev
+        .as_ref()
+        .and_then(|d| device_fingerprint_for(d, actual_name.as_deref()));
     info!(
         device = actual_name.as_deref().unwrap_or("default"),
         "Opened default audio output device"
@@ -82,6 +105,7 @@ fn open_output_stream_validated(device_name: Option<&str>) -> Result<ActiveOutpu
         _stream: stream,
         handle,
         device_name: actual_name,
+        device_fingerprint,
     })
 }
 
@@ -893,12 +917,38 @@ impl RecoveryBackoff {
 }
 
 fn is_output_healthy(active: &ActiveOutput, desired_device: Option<&str>) -> bool {
+    if Sink::try_new(&active.handle).is_err() {
+        return false;
+    }
+    let host = rodio::cpal::default_host();
     match desired_device {
-        Some(target) => list_output_devices().iter().any(|name| name == target),
+        Some(target) => {
+            let Ok(mut devs) = host.output_devices() else {
+                return false;
+            };
+            let Some(dev) = devs.find(|d| d.name().ok().as_deref() == Some(target)) else {
+                return false;
+            };
+            match &active.device_fingerprint {
+                Some(fp) => {
+                    device_fingerprint_for(&dev, Some(target)).as_deref() == Some(fp.as_str())
+                }
+                None => true,
+            }
+        }
         None => {
-            let current_default = default_output_device_name();
+            let current_default_dev = host.default_output_device();
+            let current_default = current_default_dev.as_ref().and_then(|d| d.name().ok());
             match (&active.device_name, &current_default) {
-                (Some(active_name), Some(def_name)) => active_name == def_name,
+                (Some(active_name), Some(def_name)) if active_name == def_name => {
+                    match (&active.device_fingerprint, &current_default_dev) {
+                        (Some(fp), Some(dev)) => {
+                            device_fingerprint_for(dev, Some(def_name.as_str())).as_deref()
+                                == Some(fp.as_str())
+                        }
+                        _ => true,
+                    }
+                }
                 (None, None) => true,
                 _ => false,
             }
@@ -2489,5 +2539,28 @@ mod tests {
             })
         );
         assert_eq!(engine.take_gapless_transition(), None);
+    }
+
+    #[test]
+    fn audio_engine_shutdown_command_cancels_and_terminates() {
+        let (critical_tx, critical_rx) =
+            channel::bounded::<CriticalAudioCommand>(CRITICAL_COMMAND_CAPACITY);
+        let (normal_tx, _normal_rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
+        let (wake_tx, _wake_rx) = channel::bounded::<()>(1);
+        let engine = AudioEngine {
+            critical_tx,
+            normal_tx,
+            latest_controls: Default::default(),
+            wake_tx,
+            status: Default::default(),
+            gapless_events: Default::default(),
+            dsp: SharedDsp::new(),
+        };
+
+        assert_eq!(engine.shutdown(), Ok(()));
+        assert!(matches!(
+            critical_rx.try_recv(),
+            Ok(CriticalAudioCommand::Shutdown)
+        ));
     }
 }
