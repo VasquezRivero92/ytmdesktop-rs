@@ -336,7 +336,7 @@ fn featured(
         open(item, state, tx, nav, browse);
     }
     if items.len() > 1 {
-        for i in 0..items.len() {
+        for (i, _) in items.iter().enumerate() {
             let c = center + vec2(150. + i as f32 * 17., 0.);
             if c.x + 8. > offset + available {
                 break;

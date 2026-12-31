@@ -378,7 +378,11 @@ pub fn render_miniplayer(
                         rep_col,
                         Color32::WHITE,
                         "Repetir",
-                        icons::draw_repeat,
+                        if repeat_mode == RepeatMode::One {
+                            icons::draw_repeat_one
+                        } else {
+                            icons::draw_repeat
+                        },
                     )
                     .clicked()
                     {

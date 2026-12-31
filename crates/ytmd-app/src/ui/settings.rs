@@ -199,11 +199,10 @@ fn segmented_pill<T: PartialEq + Copy>(
                                 .min_size(Vec2::new(0.0, 28.0)),
                         )
                         .clicked()
+                        && *current != *val
                     {
-                        if *current != *val {
-                            *current = *val;
-                            changed = true;
-                        }
+                        *current = *val;
+                        changed = true;
                     }
                 }
             });
@@ -233,7 +232,13 @@ pub fn render_settings(
         lastfm_complete_auth: false,
     };
 
-    let tabs: [(SettingsTab, &str, &str, fn(&Painter, Rect, Color32)); 8] = [
+    type SettingsTabEntry = (
+        SettingsTab,
+        &'static str,
+        &'static str,
+        fn(&Painter, Rect, Color32),
+    );
+    let tabs: [SettingsTabEntry; 8] = [
         (
             SettingsTab::General,
             "General",
@@ -583,7 +588,10 @@ pub fn render_settings(
                                             let label=match preset{ThemePreset::EditorialNoir=>"Noir",ThemePreset::CrimsonStudio=>"Carmesí",ThemePreset::NordicSlate=>"Nórdico",ThemePreset::WarmPaper=>"Claro",ThemePreset::AmoledPitch=>"AMOLED",ThemePreset::SynthDusk=>"Synth"};
                                             paint.text(r.left_bottom()+vec2(11.,-17.),egui::Align2::LEFT_CENTER,label,egui::FontId::proportional(12.5),colors.text_primary);
                                             paint.rect_stroke(r,10.,Stroke::new(if selected{2_f32}else{1_f32},if selected{palette.accent}else{super::theme::mix_color(palette.border_subtle,palette.text_primary,hover)}),egui::StrokeKind::Inside);
-                                            if resp.on_hover_text(preset.label()).clicked(){cfg.appearance.theme_preset=*preset;actions.save_config=true;}
+                                            if resp.on_hover_text(preset.label()).clicked() {
+                                                cfg.appearance.theme_preset = *preset;
+                                                actions.save_config = true;
+                                            }
                                         }
                                     });
                                     ui.add_space(5.);

@@ -1,15 +1,292 @@
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use ytmd_audio::stream_source::{HttpRangeFetcher, RangeFetcher};
 
 pub const VIDEO_W: usize = 854;
 pub const VIDEO_H: usize = 480;
 const VIDEO_FPS: f64 = 30.0;
 const FRAME_BYTES: usize = VIDEO_W * VIDEO_H * 3;
+const INITIAL_PROBE_BYTES: u64 = 256 * 1024;
+const PROXY_CHUNK_BYTES: u64 = 1024 * 1024;
+
+/// Parse an HTTP `Range: bytes=...` header value against `total_len`.
+/// Returns `Some((start, end_inclusive))` if satisfiable, or `None` if invalid/unsatisfiable.
+fn parse_range_header(value: &str, total_len: u64) -> Option<(u64, u64)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = value.trim().strip_prefix("bytes=")?;
+    // Only handle the first range if multiple are listed.
+    let first = spec.split(',').next()?.trim();
+    let (start_str, end_str) = first.split_once('-')?;
+    let start_str = start_str.trim();
+    let end_str = end_str.trim();
+
+    if start_str.is_empty() {
+        // Suffix range: bytes=-N
+        let suffix: u64 = end_str.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = total_len.saturating_sub(suffix);
+        return Some((start, total_len - 1));
+    }
+
+    let start: u64 = start_str.parse().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_str.is_empty() {
+        total_len - 1
+    } else {
+        let parsed_end: u64 = end_str.parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        parsed_end.min(total_len - 1)
+    };
+    Some((start, end))
+}
+
+struct RangeProxy {
+    local_url: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl RangeProxy {
+    /// Start a local loopback HTTP server that translates FFmpeg's open-ended
+    /// HTTP requests into bounded `Range: bytes=start-end` requests against YouTube.
+    /// YouTube throttles open-ended video requests to ~65-120 KB/s (or returns 403),
+    /// whereas bounded Range requests transfer at full speed (~20 MB/s).
+    fn start(
+        url: String,
+        user_agent: String,
+        parent_stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let fetcher = Arc::new(
+            HttpRangeFetcher::new(url, user_agent)
+                .map_err(|e| format!("No se pudo iniciar cliente HTTP de video: {e}"))?,
+        );
+        Self::start_with_fetcher(fetcher, parent_stop)
+    }
+
+    fn start_with_fetcher<F: RangeFetcher + 'static>(
+        fetcher: Arc<F>,
+        parent_stop: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let (first_chunk, total_len) = fetcher
+            .fetch_range(0, INITIAL_PROBE_BYTES - 1)
+            .map_err(|e| format!("No se pudo leer el flujo de video: {e}"))?;
+        if first_chunk.is_empty() {
+            return Err("El servidor devolvió un flujo de video vacío".to_string());
+        }
+        let first_chunk = Arc::new(first_chunk);
+
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .map_err(|e| format!("No se pudo abrir proxy local de video: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("No se pudo leer puerto local de video: {e}"))?
+            .port();
+        let _ = listener.set_nonblocking(true);
+
+        let proxy_stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = proxy_stop.clone();
+
+        std::thread::Builder::new()
+            .name("ytmd-video-proxy".into())
+            .spawn(move || {
+                while !stop_loop.load(Ordering::Relaxed) && !parent_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let f = fetcher.clone();
+                            let fc = first_chunk.clone();
+                            let s1 = stop_loop.clone();
+                            let s2 = parent_stop.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("ytmd-video-proxy-conn".into())
+                                .spawn(move || {
+                                    handle_proxy_conn(stream, f, fc, total_len, s1, s2);
+                                });
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|e| format!("No se pudo iniciar hilo proxy de video: {e}"))?;
+
+        Ok(Self {
+            local_url: format!("http://127.0.0.1:{port}/video"),
+            stop: proxy_stop,
+        })
+    }
+}
+
+impl Drop for RangeProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn handle_proxy_conn<F: RangeFetcher>(
+    mut stream: TcpStream,
+    fetcher: Arc<F>,
+    first_chunk: Arc<Vec<u8>>,
+    total_len: Option<u64>,
+    proxy_stop: Arc<AtomicBool>,
+    parent_stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut method = String::new();
+    let mut range_header: Option<String> = None;
+
+    {
+        let mut reader = BufReader::new(&stream);
+        let mut first_line = String::new();
+        if reader
+            .read_line(&mut first_line)
+            .ok()
+            .filter(|&n| n > 0)
+            .is_none()
+        {
+            return;
+        }
+        if let Some(m) = first_line.split_whitespace().next() {
+            method = m.to_ascii_uppercase();
+        }
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((name, val)) = trimmed.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("range") {
+                            range_header = Some(val.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if method != "GET" && method != "HEAD" {
+        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    let (start, end_opt, status_line) = if let Some(total) = total_len {
+        if let Some(ref rh) = range_header {
+            match parse_range_header(rh, total) {
+                Some((s, e)) => (s, Some(e), "HTTP/1.1 206 Partial Content"),
+                None => {
+                    let resp = format!(
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    return;
+                }
+            }
+        } else {
+            (0, Some(total.saturating_sub(1)), "HTTP/1.1 200 OK")
+        }
+    } else {
+        (0, None, "HTTP/1.1 200 OK")
+    };
+
+    let mut headers =
+        format!("{status_line}\r\nAccept-Ranges: bytes\r\nContent-Type: video/mp4\r\n");
+    if let (Some(total), Some(end)) = (total_len, end_opt) {
+        let content_len = end.saturating_sub(start) + 1;
+        headers.push_str(&format!("Content-Length: {content_len}\r\n"));
+        if status_line.contains("206") {
+            headers.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
+        }
+    }
+    headers.push_str("Connection: close\r\n\r\n");
+
+    if stream.write_all(headers.as_bytes()).is_err() {
+        return;
+    }
+    if method == "HEAD" {
+        return;
+    }
+
+    let mut pos = start;
+    let cached_len = first_chunk.len() as u64;
+
+    loop {
+        if proxy_stop.load(Ordering::Relaxed) || parent_stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(end) = end_opt {
+            if pos > end {
+                break;
+            }
+        }
+
+        // Serve from cached initial chunk when within its range (instant moov/header reads)
+        if pos < cached_len {
+            let avail_end = end_opt
+                .map(|e| e.min(cached_len - 1))
+                .unwrap_or(cached_len - 1);
+            let slice = &first_chunk[pos as usize..=avail_end as usize];
+            if stream.write_all(slice).is_err() {
+                break;
+            }
+            pos = avail_end + 1;
+            continue;
+        }
+
+        let chunk_end = match end_opt {
+            Some(end) => (pos + PROXY_CHUNK_BYTES - 1).min(end),
+            None => pos + PROXY_CHUNK_BYTES - 1,
+        };
+
+        let mut fetched: Option<Vec<u8>> = None;
+        for attempt in 0..3 {
+            if proxy_stop.load(Ordering::Relaxed) || parent_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match fetcher.fetch_range(pos, chunk_end) {
+                Ok((bytes, _)) => {
+                    fetched = Some(bytes);
+                    break;
+                }
+                Err(_) if attempt < 2 => {
+                    std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let Some(bytes) = fetched else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        if stream.write_all(&bytes).is_err() {
+            break;
+        }
+        pos += bytes.len() as u64;
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SyncClock {
@@ -114,6 +391,11 @@ impl VideoPlayer {
         if let Some(flag) = self.stop_flag.take() {
             flag.store(true, Ordering::SeqCst);
         }
+        // Detach shared status atomics so an exiting previous decode thread
+        // cannot poison a newly-loading next track.
+        self.ended = Arc::new(AtomicBool::new(false));
+        self.ffmpeg_missing = Arc::new(AtomicBool::new(false));
+        self.ffmpeg_error = Arc::new(Mutex::new(None));
         self.frame_rx = None;
         self.recycle_tx = None;
         self.texture = None;
@@ -168,6 +450,19 @@ impl VideoPlayer {
         let spawn_res = std::thread::Builder::new()
             .name("ytmd-video-decode".into())
             .spawn(move || {
+                let proxy = match RangeProxy::start(url, user_agent, stop.clone()) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        tracing::warn!(error = %msg, "Video range proxy failed to start");
+                        if let Ok(mut slot) = ffmpeg_error.lock() {
+                            *slot = Some(msg);
+                        }
+                        ended.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
+                        return;
+                    }
+                };
+
                 let mut cmd = Command::new("ffmpeg");
                 #[cfg(target_os = "windows")]
                 {
@@ -184,18 +479,6 @@ impl VideoPlayer {
                     "2".into(),
                     "-rw_timeout".into(),
                     "10000000".into(),
-                    "-reconnect".into(),
-                    "1".into(),
-                    "-reconnect_streamed".into(),
-                    "1".into(),
-                    "-reconnect_delay_max".into(),
-                    "2".into(),
-                    "-reconnect_max_retries".into(),
-                    "2".into(),
-                    "-reconnect_delay_total_max".into(),
-                    "6".into(),
-                    "-user_agent".into(),
-                    user_agent,
                 ];
                 if start > 0.5 {
                     args.push("-ss".into());
@@ -203,7 +486,7 @@ impl VideoPlayer {
                 }
                 args.extend([
                     "-i".into(),
-                    url,
+                    proxy.local_url.clone(),
                     "-an".into(),
                     "-sn".into(),
                     "-dn".into(),
@@ -320,7 +603,7 @@ impl VideoPlayer {
                             let sleep_ms = if !playing {
                                 40
                             } else {
-                                ((diff * 1000.0).min(30.0).max(2.0)) as u64
+                                (diff * 1000.0).clamp(2.0, 30.0) as u64
                             };
                             std::thread::sleep(Duration::from_millis(sleep_ms));
                         }
@@ -450,5 +733,144 @@ impl VideoPlayer {
 impl Drop for VideoPlayer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    struct MockFetcher {
+        data: Vec<u8>,
+    }
+
+    impl RangeFetcher for MockFetcher {
+        fn fetch_range(
+            &self,
+            start: u64,
+            end_inclusive: u64,
+        ) -> anyhow::Result<(Vec<u8>, Option<u64>)> {
+            let total = self.data.len() as u64;
+            if start >= total {
+                return Ok((Vec::new(), Some(total)));
+            }
+            let end = end_inclusive.min(total - 1);
+            Ok((
+                self.data[start as usize..=end as usize].to_vec(),
+                Some(total),
+            ))
+        }
+    }
+
+    #[test]
+    fn parses_http_range_headers() {
+        assert_eq!(parse_range_header("bytes=0-", 1000), Some((0, 999)));
+        assert_eq!(parse_range_header("bytes=100-199", 1000), Some((100, 199)));
+        assert_eq!(parse_range_header("bytes=500-5000", 1000), Some((500, 999)));
+        assert_eq!(parse_range_header("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range_header("bytes=1000-", 1000), None);
+        assert_eq!(parse_range_header("bytes=500-100", 1000), None);
+    }
+
+    #[test]
+    fn range_proxy_serves_open_ended_and_bounded_requests() {
+        let payload: Vec<u8> = (0..600_000u32).map(|i| (i % 251) as u8).collect();
+        let fetcher = Arc::new(MockFetcher {
+            data: payload.clone(),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let proxy = RangeProxy::start_with_fetcher(fetcher, stop.clone()).unwrap();
+        let addr = proxy
+            .local_url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/video")
+            .unwrap();
+
+        // Open-ended Range request starting past the cached initial chunk
+        let mut conn = TcpStream::connect(addr).unwrap();
+        conn.write_all(b"GET /video HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=300000-\r\n\r\n")
+            .unwrap();
+        let mut resp = Vec::new();
+        conn.read_to_end(&mut resp).unwrap();
+
+        let header_end = resp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header terminator");
+        let headers = String::from_utf8_lossy(&resp[..header_end]);
+        assert!(
+            headers.starts_with("HTTP/1.1 206 Partial Content"),
+            "{headers}"
+        );
+        assert!(
+            headers.contains("Content-Range: bytes 300000-599999/600000"),
+            "{headers}"
+        );
+        assert_eq!(&resp[header_end + 4..], &payload[300_000..]);
+
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    #[ignore = "Requires live internet access to YouTube and FFmpeg"]
+    fn live_music_video_decodes_quickly_via_range_proxy() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let client = ytmd_innertube::InnerTubeClient::new(None).unwrap();
+        for vid in ["dX4BcD1K9fU", "ZblFXnv8eAA", "WlTlUseVt7E"] {
+            let t0 = Instant::now();
+            let (url, ua) = rt.block_on(client.resolve_video_stream(vid)).unwrap();
+            let resolve_ms = t0.elapsed().as_millis();
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let proxy = RangeProxy::start(url, ua, stop.clone()).unwrap();
+
+            let t1 = Instant::now();
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-threads",
+                    "2",
+                    "-rw_timeout",
+                    "10000000",
+                    "-ss",
+                    "10.00",
+                    "-i",
+                    &proxy.local_url,
+                    "-an",
+                    "-sn",
+                    "-dn",
+                    "-vf",
+                    "scale=854:480:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad=854:480:(ow-iw)/2:(oh-ih)/2:black,fps=30",
+                    "-frames:v",
+                    "5",
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .unwrap();
+            let decode_ms = t1.elapsed().as_millis();
+            stop.store(true, Ordering::SeqCst);
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            eprintln!(
+                "vid={vid} resolve={resolve_ms}ms decode5frames={decode_ms}ms bytes={} stderr={stderr}",
+                output.stdout.len()
+            );
+            assert!(output.status.success(), "ffmpeg failed for {vid}: {stderr}");
+            assert_eq!(output.stdout.len(), FRAME_BYTES * 5);
+            assert!(
+                decode_ms < 8000,
+                "decode took too long for {vid}: {decode_ms}ms"
+            );
+        }
     }
 }

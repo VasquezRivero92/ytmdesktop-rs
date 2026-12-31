@@ -61,104 +61,117 @@ pub fn icon_button(
     }
 }
 
+// Shared 24-unit grid keeps strokes consistent in the sidebar and toolbar.
+struct Glyph<'a> {
+    painter: &'a Painter,
+    rect: Rect,
+    stroke: Stroke,
+}
+
+impl<'a> Glyph<'a> {
+    fn new(painter: &'a Painter, rect: Rect, color: Color32) -> Self {
+        Self {
+            painter,
+            rect,
+            stroke: Stroke::new((rect.width() * 0.078).clamp(1.4, 2.2), color),
+        }
+    }
+
+    fn at(&self, x: f32, y: f32) -> Pos2 {
+        self.rect.min + vec2(x, y) * (self.rect.width() / 24.)
+    }
+
+    fn path(&self, points: &[(u8, u8)]) {
+        let points = points
+            .iter()
+            .map(|&(x, y)| self.at(x as f32, y as f32))
+            .collect();
+        self.painter.add(egui::Shape::line(points, self.stroke));
+    }
+}
+
 pub fn draw_home(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.34;
-    let roof = vec![
-        pos2(c.x, c.y - s),
-        pos2(c.x + s, c.y - s * 0.1),
-        pos2(c.x + s * 0.72, c.y - s * 0.1),
-        pos2(c.x + s * 0.72, c.y + s * 0.88),
-        pos2(c.x + s * 0.22, c.y + s * 0.88),
-        pos2(c.x + s * 0.22, c.y + s * 0.28),
-        pos2(c.x - s * 0.22, c.y + s * 0.28),
-        pos2(c.x - s * 0.22, c.y + s * 0.88),
-        pos2(c.x - s * 0.72, c.y + s * 0.88),
-        pos2(c.x - s * 0.72, c.y - s * 0.1),
-        pos2(c.x - s, c.y - s * 0.1),
-    ];
-    p.add(egui::Shape::closed_line(roof, Stroke::new(1.6_f32, color)));
+    let g = Glyph::new(p, rect, color);
+    g.path(&[
+        (12, 3),
+        (20, 9),
+        (20, 19),
+        (18, 21),
+        (6, 21),
+        (4, 19),
+        (4, 9),
+        (12, 3),
+    ]);
+    g.path(&[(9, 16), (15, 16)]);
 }
 
 pub fn draw_explore(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width() * 0.34;
-    p.circle_stroke(c, r, Stroke::new(1.6_f32, color));
-    let needle = vec![
-        pos2(c.x + r * 0.45, c.y - r * 0.45),
-        pos2(c.x + r * 0.15, c.y + r * 0.15),
-        pos2(c.x - r * 0.45, c.y + r * 0.45),
-        pos2(c.x - r * 0.15, c.y - r * 0.15),
-    ];
-    p.add(egui::Shape::closed_line(
-        needle,
-        Stroke::new(1.4_f32, color),
+    let g = Glyph::new(p, rect, color);
+    p.circle_stroke(rect.center(), rect.width() * 0.4, g.stroke);
+    p.add(egui::Shape::convex_polygon(
+        vec![g.at(17., 7.), g.at(14., 14.), g.at(7., 17.), g.at(10., 10.)],
+        color,
+        Stroke::NONE,
     ));
 }
 
 pub fn draw_library(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.30;
-    let r = Rect::from_center_size(pos2(c.x + s * 0.15, c.y - s * 0.15), vec2(s * 1.4, s * 1.4));
-    p.rect_stroke(
-        r,
-        2.0,
-        Stroke::new(1.5_f32, color),
-        egui::StrokeKind::Inside,
-    );
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.85, c.y - s * 0.3),
-            pos2(c.x - s * 0.85, c.y + s * 0.85),
-        ],
-        Stroke::new(1.5_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.85, c.y + s * 0.85),
-            pos2(c.x + s * 0.4, c.y + s * 0.85),
-        ],
-        Stroke::new(1.5_f32, color),
-    );
+    let g = Glyph::new(p, rect, color);
+    g.path(&[(4, 4), (4, 20)]);
+    g.path(&[(9, 4), (9, 20)]);
+    g.path(&[(14, 5), (18, 4), (21, 19), (17, 20), (14, 5)]);
 }
 
 pub fn draw_queue(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.30;
-    for dy in [-0.55_f32, 0.0, 0.55] {
-        p.line_segment(
-            [pos2(c.x - s, c.y + s * dy), pos2(c.x + s, c.y + s * dy)],
-            Stroke::new(1.6_f32, color),
-        );
-    }
+    let g = Glyph::new(p, rect, color);
+    g.path(&[(3, 5), (21, 5)]);
+    g.path(&[(3, 11), (12, 11)]);
+    g.path(&[(3, 17), (10, 17)]);
+    p.add(egui::Shape::convex_polygon(
+        vec![g.at(15., 11.), g.at(22., 16.), g.at(15., 21.)],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 pub fn draw_lyrics(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.32;
-    let note_head = pos2(c.x - s * 0.3, c.y + s * 0.45);
-    p.circle_stroke(note_head, s * 0.28, Stroke::new(1.5_f32, color));
-    p.line_segment(
-        [
-            pos2(note_head.x + s * 0.25, note_head.y),
-            pos2(note_head.x + s * 0.25, c.y - s * 0.75),
-        ],
-        Stroke::new(1.5_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(note_head.x + s * 0.25, c.y - s * 0.75),
-            pos2(c.x + s * 0.65, c.y - s * 0.45),
-        ],
-        Stroke::new(1.8_f32, color),
-    );
+    let g = Glyph::new(p, rect, color);
+    g.path(&[
+        (6, 4),
+        (18, 4),
+        (21, 7),
+        (21, 15),
+        (19, 17),
+        (11, 17),
+        (6, 21),
+        (6, 17),
+        (3, 15),
+        (3, 7),
+        (6, 4),
+    ]);
+    g.path(&[(8, 9), (16, 9)]);
+    g.path(&[(8, 13), (13, 13)]);
+}
+
+pub fn draw_waves(p: &Painter, rect: Rect, color: Color32) {
+    let g = Glyph::new(p, rect, color);
+    for y in [7, 12, 17] {
+        g.path(&[(3, y), (7, y - 2), (16, y + 2), (21, y)]);
+    }
 }
 
 pub fn draw_settings(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width() * 0.28;
-    p.circle_stroke(c, r, Stroke::new(1.6_f32, color));
-    p.circle_filled(c, r * 0.35, color);
+    let g = Glyph::new(p, rect, color);
+    let teeth = (0..32)
+        .map(|i| {
+            let radius = if i % 4 < 2 { 10. } else { 7.6 };
+            rect.center()
+                + Vec2::angled((i as f32 - 0.5) * std::f32::consts::TAU / 32.)
+                    * (radius * rect.width() / 24.)
+        })
+        .collect();
+    p.add(egui::Shape::closed_line(teeth, g.stroke));
+    p.circle_stroke(rect.center(), rect.width() * 0.14, g.stroke);
 }
 
 pub fn draw_search(p: &Painter, rect: Rect, color: Color32) {
@@ -175,73 +188,66 @@ pub fn draw_search(p: &Painter, rect: Rect, color: Color32) {
     );
 }
 
+// Mirror the same rounded silhouette for both skip directions.
+fn transport(p: &Painter, rect: Rect, color: Color32, skip: bool, reverse: bool) {
+    let unit = rect.width() / 24.;
+    let point = |x: f32, y: f32| rect.center() + vec2(if reverse { -x } else { x }, y) * unit;
+    let scale = if skip { 0.86 } else { 1. };
+    let offset = if skip { -2. } else { 0. };
+    let outline = [
+        (-5., -5.6),
+        (-4.7, -6.5),
+        (-4., -6.9),
+        (-3.1, -6.7),
+        (6.8, -1.2),
+        (7.4, -0.6),
+        (7.5, 0.),
+        (7.4, 0.6),
+        (6.8, 1.2),
+        (-3.1, 6.7),
+        (-4., 6.9),
+        (-4.7, 6.5),
+        (-5., 5.6),
+    ];
+    let mut points: Vec<_> = outline
+        .into_iter()
+        .map(|(x, y)| point(x * scale + offset, y * scale))
+        .collect();
+    if reverse {
+        points.reverse();
+    }
+    p.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
+    if skip {
+        p.rect_filled(
+            Rect::from_center_size(point(5.8, 0.), vec2(2.4, 12.) * unit),
+            2.,
+            color,
+        );
+    }
+}
+
 pub fn draw_play(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width() * 0.30;
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(c.x - r * 0.55, c.y - r * 0.85),
-            pos2(c.x - r * 0.55, c.y + r * 0.85),
-            pos2(c.x + r * 0.90, c.y),
-        ],
-        color,
-        Stroke::NONE,
-    ));
+    transport(p, rect, color, false, false);
 }
 
 pub fn draw_pause(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let w = rect.width() * 0.12;
-    let h = rect.height() * 0.46;
-    let gap = rect.width() * 0.11;
-    p.rect_filled(
-        Rect::from_center_size(pos2(c.x - gap, c.y), vec2(w, h)),
-        1.0,
-        color,
-    );
-    p.rect_filled(
-        Rect::from_center_size(pos2(c.x + gap, c.y), vec2(w, h)),
-        1.0,
-        color,
-    );
+    let unit = rect.width() / 24.;
+    for x in [-3.5, 3.5] {
+        let center = rect.center() + vec2(x * unit, 0.);
+        p.rect_filled(
+            Rect::from_center_size(center, vec2(4.4, 13.) * unit),
+            2.,
+            color,
+        );
+    }
 }
 
 pub fn draw_prev(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width() * 0.26;
-    p.rect_filled(
-        Rect::from_center_size(pos2(c.x - r * 0.85, c.y), vec2(2.2, r * 1.5)),
-        0.5,
-        color,
-    );
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(c.x + r * 0.8, c.y - r * 0.75),
-            pos2(c.x + r * 0.8, c.y + r * 0.75),
-            pos2(c.x - r * 0.5, c.y),
-        ],
-        color,
-        Stroke::NONE,
-    ));
+    transport(p, rect, color, true, true);
 }
 
 pub fn draw_next(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let r = rect.width() * 0.26;
-    p.rect_filled(
-        Rect::from_center_size(pos2(c.x + r * 0.85, c.y), vec2(2.2, r * 1.5)),
-        0.5,
-        color,
-    );
-    p.add(egui::Shape::convex_polygon(
-        vec![
-            pos2(c.x - r * 0.8, c.y - r * 0.75),
-            pos2(c.x - r * 0.8, c.y + r * 0.75),
-            pos2(c.x + r * 0.5, c.y),
-        ],
-        color,
-        Stroke::NONE,
-    ));
+    transport(p, rect, color, true, false);
 }
 
 pub fn draw_thumbs_up(p: &Painter, rect: Rect, color: Color32) {
@@ -326,129 +332,72 @@ pub fn draw_thumbs_down_filled(p: &Painter, rect: Rect, color: Color32) {
     );
 }
 
+fn media_glyph(p: &Painter, rect: Rect, color: Color32) -> Glyph<'_> {
+    let mut glyph = Glyph::new(p, rect.shrink(rect.width() * 0.1), color);
+    glyph.stroke.width = (rect.width() * 0.056).clamp(1.3, 2.);
+    glyph
+}
+
+fn speaker(g: &Glyph<'_>) {
+    g.path(&[(11, 4), (6, 9), (3, 9), (3, 15), (6, 15), (11, 20), (11, 4)]);
+}
+
 pub fn draw_volume(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.28;
-    let body = vec![
-        pos2(c.x - s * 0.85, c.y - s * 0.35),
-        pos2(c.x - s * 0.35, c.y - s * 0.35),
-        pos2(c.x + s * 0.2, c.y - s * 0.85),
-        pos2(c.x + s * 0.2, c.y + s * 0.85),
-        pos2(c.x - s * 0.35, c.y + s * 0.35),
-        pos2(c.x - s * 0.85, c.y + s * 0.35),
-    ];
-    p.add(egui::Shape::closed_line(body, Stroke::new(1.5_f32, color)));
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.55, c.y - s * 0.4),
-            pos2(c.x + s * 0.55, c.y + s * 0.4),
-        ],
-        Stroke::new(1.5_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.88, c.y - s * 0.68),
-            pos2(c.x + s * 0.88, c.y + s * 0.68),
-        ],
-        Stroke::new(1.5_f32, color),
-    );
+    let g = media_glyph(p, rect, color);
+    speaker(&g);
+    for radius in [5., 9.] {
+        let arc = (-5..=5)
+            .map(|i| {
+                let angle = i as f32 * 0.145;
+                g.at(12. + radius * angle.cos(), 12. + radius * angle.sin())
+            })
+            .collect();
+        p.add(egui::Shape::line(arc, g.stroke));
+    }
 }
 
 pub fn draw_mute(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.28;
-    let body = vec![
-        pos2(c.x - s * 0.85, c.y - s * 0.35),
-        pos2(c.x - s * 0.35, c.y - s * 0.35),
-        pos2(c.x + s * 0.2, c.y - s * 0.85),
-        pos2(c.x + s * 0.2, c.y + s * 0.85),
-        pos2(c.x - s * 0.35, c.y + s * 0.35),
-        pos2(c.x - s * 0.85, c.y + s * 0.35),
-    ];
-    p.add(egui::Shape::closed_line(body, Stroke::new(1.5_f32, color)));
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.48, c.y - s * 0.35),
-            pos2(c.x + s * 0.95, c.y + s * 0.35),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.95, c.y - s * 0.35),
-            pos2(c.x + s * 0.48, c.y + s * 0.35),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
+    let g = media_glyph(p, rect, color);
+    speaker(&g);
+    g.path(&[(15, 9), (21, 15)]);
+    g.path(&[(15, 15), (21, 9)]);
 }
 
 pub fn draw_repeat(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.28;
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.75, c.y - s * 0.45),
-            pos2(c.x + s * 0.75, c.y - s * 0.45),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.75, c.y + s * 0.45),
-            pos2(c.x - s * 0.75, c.y + s * 0.45),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x + s * 0.45, c.y - s * 0.75),
-            pos2(c.x + s * 0.82, c.y - s * 0.45),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.45, c.y + s * 0.75),
-            pos2(c.x - s * 0.82, c.y + s * 0.45),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
+    let g = media_glyph(p, rect, color);
+    g.path(&[(3, 13), (3, 10), (4, 8), (6, 7), (20, 7)]);
+    g.path(&[(17, 4), (20, 7), (17, 10)]);
+    g.path(&[(21, 11), (21, 14), (20, 16), (18, 17), (4, 17)]);
+    g.path(&[(7, 14), (4, 17), (7, 20)]);
+}
+
+pub fn draw_repeat_one(p: &Painter, rect: Rect, color: Color32) {
+    draw_repeat(p, rect, color);
+    let g = media_glyph(p, rect, color);
+    g.path(&[(10, 11), (12, 10), (12, 14)]);
 }
 
 pub fn draw_shuffle(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.28;
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.8, c.y - s * 0.5),
-            pos2(c.x + s * 0.8, c.y + s * 0.5),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
-    p.line_segment(
-        [
-            pos2(c.x - s * 0.8, c.y + s * 0.5),
-            pos2(c.x + s * 0.8, c.y - s * 0.5),
-        ],
-        Stroke::new(1.6_f32, color),
-    );
+    let g = media_glyph(p, rect, color);
+    g.path(&[(3, 17), (6, 17), (8, 16), (15, 8), (17, 7), (21, 7)]);
+    g.path(&[(3, 7), (6, 7), (8, 8), (9, 9)]);
+    g.path(&[(14, 15), (15, 16), (17, 17), (21, 17)]);
+    for y in [7, 17] {
+        g.path(&[(18, y - 3), (21, y), (18, y + 3)]);
+    }
 }
 
 pub fn draw_miniplayer(p: &Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = rect.width() * 0.30;
+    let g = media_glyph(p, rect, color);
     p.rect_stroke(
-        Rect::from_center_size(c, vec2(s * 2.0, s * 1.45)),
-        2.0,
-        Stroke::new(1.5_f32, color),
-        egui::StrokeKind::Inside,
+        Rect::from_min_max(g.at(2., 4.), g.at(22., 20.)),
+        3.,
+        g.stroke,
+        egui::StrokeKind::Middle,
     );
     p.rect_filled(
-        Rect::from_min_size(
-            pos2(c.x + s * 0.1, c.y + s * 0.05),
-            vec2(s * 0.72, s * 0.52),
-        ),
-        1.0,
+        Rect::from_min_max(g.at(11., 11.), g.at(19., 17.)),
+        1.5,
         color,
     );
 }

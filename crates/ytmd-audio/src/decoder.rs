@@ -1,6 +1,6 @@
+use crate::ring_buffer::{pcm_ring_buffer, PcmConsumer, PcmProducer};
 use crate::stream_source::{BufferedHttpStream, PagedStreamReader};
 use anyhow::{anyhow, Context, Result};
-use crossbeam_channel::{Receiver, Sender};
 use rodio::Source;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,7 @@ pub struct DecodeControl {
     pub seek_ms: Arc<AtomicI64>,
     pub seek_base_ms: Arc<AtomicU64>,
     pub played_samples: Arc<AtomicU64>,
+    pub underrun_samples: Arc<AtomicU64>,
     pub sample_rate: u32,
     pub channels: u16,
     pub active: Arc<AtomicBool>,
@@ -56,6 +57,10 @@ impl DecodeControl {
     pub fn last_error(&self) -> Option<String> {
         self.decode_error.lock().ok().and_then(|g| g.clone())
     }
+
+    pub fn underrun_samples(&self) -> u64 {
+        self.underrun_samples.load(Ordering::Relaxed)
+    }
 }
 
 pub fn hint_from_mime(mime_type: &str) -> Hint {
@@ -80,6 +85,7 @@ pub fn hint_from_mime(mime_type: &str) -> Hint {
 pub struct OpenedStream {
     pub source: PcmStreamSource,
     pub control: Arc<DecodeControl>,
+    pub stream_template: Option<BufferedHttpStream>,
 }
 
 struct ProbedFormat {
@@ -140,6 +146,8 @@ fn probe_media_source(media_source: Box<dyn MediaSource>, mime_type: &str) -> Re
 /// Streams larger than 6 MB use `PagedStreamReader` (capped at 4 MB LRU RAM)
 /// instead of buffering the entire file in memory.
 const LONG_STREAM_RAM_THRESHOLD: u64 = 6 * 1024 * 1024;
+const PCM_RING_CAPACITY: usize = 65_536;
+const PCM_SCRATCH_LEN: usize = 256;
 
 pub fn open_decode_session(
     url: String,
@@ -147,12 +155,30 @@ pub fn open_decode_session(
     user_agent: String,
     content_length: Option<u64>,
 ) -> Result<OpenedStream> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    open_decode_session_cancellable(
+        url,
+        mime_type,
+        user_agent,
+        content_length,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn open_decode_session_cancellable(
+    url: String,
+    mime_type: String,
+    user_agent: String,
+    content_length: Option<u64>,
+    cancel: Arc<AtomicBool>,
+) -> Result<OpenedStream> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("Stream open cancelled"));
+    }
     if content_length
         .map(|len| len > LONG_STREAM_RAM_THRESHOLD)
         .unwrap_or(false)
     {
-        let reader = PagedStreamReader::open_url(url, user_agent, content_length)
+        let reader = PagedStreamReader::open_url(url, user_agent, content_length, cancel.clone())
             .context("Failed to open paged HTTP audio stream for long track")?;
         return open_decode_internal(Box::new(reader), None, None, &mime_type, cancel);
     }
@@ -173,6 +199,9 @@ pub fn open_decode_prefetched(
     mime_type: String,
     cancel: Arc<AtomicBool>,
 ) -> Result<OpenedStream> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("Stream open cancelled"));
+    }
     let stream_template = stream.clone_at_start();
     open_decode_internal(
         Box::new(stream),
@@ -184,7 +213,16 @@ pub fn open_decode_prefetched(
 }
 
 pub fn open_decode_file(path: std::path::PathBuf) -> Result<OpenedStream> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    open_decode_file_cancellable(path, Arc::new(AtomicBool::new(false)))
+}
+
+pub fn open_decode_file_cancellable(
+    path: std::path::PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> Result<OpenedStream> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("File open cancelled"));
+    }
     let file = std::fs::File::open(&path)
         .with_context(|| format!("Failed to open offline audio file {}", path.display()))?;
     let ext = path
@@ -210,15 +248,23 @@ fn open_decode_internal(
     mime_type: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<OpenedStream> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("Stream open cancelled"));
+    }
     let probed = probe_media_source(media_source, mime_type)?;
-    let (tx, rx) = crossbeam_channel::bounded::<Vec<f32>>(16);
+    if cancel.load(Ordering::Acquire) {
+        return Err(anyhow!("Stream open cancelled"));
+    }
+    let (producer, consumer) = pcm_ring_buffer(PCM_RING_CAPACITY);
     let flush = Arc::new(AtomicBool::new(false));
+    let underrun_samples = Arc::new(AtomicU64::new(0));
     let control = Arc::new(DecodeControl {
         cancel,
         flush: flush.clone(),
         seek_ms: Arc::new(AtomicI64::new(-1)),
         seek_base_ms: Arc::new(AtomicU64::new(0)),
         played_samples: Arc::new(AtomicU64::new(0)),
+        underrun_samples: underrun_samples.clone(),
         sample_rate: probed.sample_rate,
         channels: probed.channels,
         active: Arc::new(AtomicBool::new(true)),
@@ -227,29 +273,35 @@ fn open_decode_internal(
     });
 
     let ctrl_thread = control.clone();
+    let tpl_for_decode = stream_template.as_ref().map(|t| t.clone_at_start());
     let mime_owned = mime_type.to_string();
     std::thread::Builder::new()
         .name("ytmd-decode-thread".into())
         .spawn(move || {
             decode_loop(
                 probed,
-                stream_template,
+                tpl_for_decode,
                 file_path,
                 mime_owned,
-                tx,
+                producer,
                 ctrl_thread,
             );
         })?;
 
     let source = PcmStreamSource::new(
-        rx,
+        consumer,
         control.channels,
         control.sample_rate,
         control.active.clone(),
         flush,
         control.played_samples.clone(),
+        underrun_samples,
     );
-    Ok(OpenedStream { source, control })
+    Ok(OpenedStream {
+        source,
+        control,
+        stream_template,
+    })
 }
 
 fn decode_loop(
@@ -257,7 +309,7 @@ fn decode_loop(
     stream_template: Option<BufferedHttpStream>,
     file_path: Option<std::path::PathBuf>,
     mime_type: String,
-    tx: Sender<Vec<f32>>,
+    mut producer: PcmProducer,
     control: Arc<DecodeControl>,
 ) {
     let mut consecutive_errors = 0usize;
@@ -393,25 +445,21 @@ fn decode_loop(
                     *buf = SampleBuffer::<f32>::new(duration, spec);
                 }
                 buf.copy_interleaved_ref(decoded);
-                let samples = buf.samples().to_vec();
+                let samples = buf.samples();
                 if samples.is_empty() {
                     continue;
                 }
 
-                let mut chunk = samples;
-                while !control.cancel.load(Ordering::Relaxed) {
+                let mut offset = 0usize;
+                while offset < samples.len() && !control.cancel.load(Ordering::Relaxed) {
                     if control.seek_ms.load(Ordering::Relaxed) >= 0 {
                         break;
                     }
-                    match tx.send_timeout(chunk, Duration::from_millis(25)) {
-                        Ok(()) => break,
-                        Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
-                            chunk = returned;
-                        }
-                        Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                            control.active.store(false, Ordering::SeqCst);
-                            return;
-                        }
+                    let pushed = producer.push_slice(&samples[offset..]);
+                    if pushed > 0 {
+                        offset += pushed;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(4));
                     }
                 }
             }
@@ -445,34 +493,43 @@ fn decode_loop(
 }
 
 pub struct PcmStreamSource {
-    rx: Receiver<Vec<f32>>,
-    current_buf: Vec<f32>,
+    consumer: PcmConsumer,
+    scratch: [f32; PCM_SCRATCH_LEN],
+    buf_len: usize,
     cursor: usize,
     channels: u16,
     sample_rate: u32,
     active: Arc<AtomicBool>,
     flush: Arc<AtomicBool>,
     played_samples: Arc<AtomicU64>,
+    underrun_samples: Arc<AtomicU64>,
+    pending_played: u64,
+    pending_underruns: u64,
 }
 
 impl PcmStreamSource {
     pub fn new(
-        rx: Receiver<Vec<f32>>,
+        consumer: PcmConsumer,
         channels: u16,
         sample_rate: u32,
         active: Arc<AtomicBool>,
         flush: Arc<AtomicBool>,
         played_samples: Arc<AtomicU64>,
+        underrun_samples: Arc<AtomicU64>,
     ) -> Self {
         Self {
-            rx,
-            current_buf: Vec::new(),
+            consumer,
+            scratch: [0.0; PCM_SCRATCH_LEN],
+            buf_len: 0,
             cursor: 0,
             channels,
             sample_rate,
             active,
             flush,
             played_samples,
+            underrun_samples,
+            pending_played: 0,
+            pending_underruns: 0,
         }
     }
 
@@ -483,45 +540,61 @@ impl PcmStreamSource {
     pub fn rate_hz(&self) -> u32 {
         self.sample_rate
     }
+
+    #[inline]
+    fn flush_counters(&mut self) {
+        if self.pending_played > 0 {
+            self.played_samples
+                .fetch_add(self.pending_played, Ordering::Relaxed);
+            self.pending_played = 0;
+        }
+        if self.pending_underruns > 0 {
+            self.underrun_samples
+                .fetch_add(self.pending_underruns, Ordering::Relaxed);
+            self.pending_underruns = 0;
+        }
+    }
 }
 
 impl Iterator for PcmStreamSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if self.flush.swap(false, Ordering::SeqCst) {
-                self.current_buf.clear();
-                self.cursor = 0;
-                while self.rx.try_recv().is_ok() {}
-            }
-
-            if self.cursor < self.current_buf.len() {
-                let sample = self.current_buf[self.cursor];
-                self.cursor += 1;
-                self.played_samples.fetch_add(1, Ordering::Relaxed);
-                return Some(sample);
-            }
-
-            match self.rx.try_recv() {
-                Ok(buf) => {
-                    self.current_buf = buf;
-                    self.cursor = 0;
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => {
-                    if self.active.load(Ordering::Relaxed) {
-                        if let Ok(buf) = self.rx.recv_timeout(Duration::from_millis(5)) {
-                            self.current_buf = buf;
-                            self.cursor = 0;
-                            continue;
-                        }
-                        return Some(0.0);
-                    }
-                    return None;
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => return None,
-            }
+        if self.flush.swap(false, Ordering::AcqRel) {
+            self.buf_len = 0;
+            self.cursor = 0;
+            self.pending_played = 0;
+            self.consumer.clear();
         }
+
+        if self.cursor < self.buf_len {
+            let sample = self.scratch[self.cursor];
+            self.cursor += 1;
+            self.pending_played += 1;
+            return Some(sample);
+        }
+
+        self.flush_counters();
+
+        let popped = self.consumer.pop_slice(&mut self.scratch);
+        if popped > 0 {
+            self.buf_len = popped;
+            self.cursor = 1;
+            self.pending_played = 1;
+            return Some(self.scratch[0]);
+        }
+
+        if self.active.load(Ordering::Acquire) {
+            self.pending_underruns += 1;
+            if self.pending_underruns >= PCM_SCRATCH_LEN as u64 {
+                self.underrun_samples
+                    .fetch_add(self.pending_underruns, Ordering::Relaxed);
+                self.pending_underruns = 0;
+            }
+            return Some(0.0);
+        }
+
+        None
     }
 }
 
@@ -549,26 +622,57 @@ mod tests {
 
     #[test]
     fn pcm_stream_source_flushes_stale_samples_on_seek() {
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (mut prod, cons) = pcm_ring_buffer(256);
         let active = Arc::new(AtomicBool::new(true));
         let flush = Arc::new(AtomicBool::new(false));
         let played = Arc::new(AtomicU64::new(0));
-        tx.send(vec![0.1, 0.2, 0.3]).unwrap();
-        tx.send(vec![0.4, 0.5]).unwrap();
+        let underruns = Arc::new(AtomicU64::new(0));
+        prod.push_slice(&[0.1, 0.2, 0.3, 0.4, 0.5]);
 
-        let mut src =
-            PcmStreamSource::new(rx, 2, 48000, active.clone(), flush.clone(), played.clone());
+        let mut src = PcmStreamSource::new(
+            cons,
+            2,
+            48000,
+            active.clone(),
+            flush.clone(),
+            played.clone(),
+            underruns,
+        );
         assert_eq!(src.next(), Some(0.1));
 
-        // Trigger flush and push post-seek audio
+        // Trigger flush; stale samples are cleared without blocking.
         flush.store(true, Ordering::SeqCst);
-        tx.send(vec![0.9]).unwrap();
-        // Wait: flush drains rx including 0.9 if pushed before flush runs; let's test draining stale first
-        assert_eq!(src.next(), Some(0.0)); // drained stale + 0.9, active -> 0.0
+        assert_eq!(src.next(), Some(0.0));
 
-        tx.send(vec![0.88]).unwrap();
+        prod.push_slice(&[0.88]);
         assert_eq!(src.next(), Some(0.88));
         active.store(false, Ordering::SeqCst);
         assert_eq!(src.next(), None);
+    }
+
+    #[test]
+    fn pcm_stream_source_never_blocks_on_empty_ring() {
+        let (_prod, cons) = pcm_ring_buffer(256);
+        let active = Arc::new(AtomicBool::new(true));
+        let flush = Arc::new(AtomicBool::new(false));
+        let played = Arc::new(AtomicU64::new(0));
+        let underruns = Arc::new(AtomicU64::new(0));
+
+        let mut src = PcmStreamSource::new(
+            cons,
+            2,
+            48000,
+            active.clone(),
+            flush,
+            played,
+            underruns.clone(),
+        );
+
+        let started = std::time::Instant::now();
+        for _ in 0..10_000 {
+            assert_eq!(src.next(), Some(0.0));
+        }
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert!(underruns.load(Ordering::Relaxed) >= 9_700);
     }
 }

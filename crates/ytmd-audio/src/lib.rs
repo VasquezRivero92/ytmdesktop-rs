@@ -1,19 +1,29 @@
 pub mod decoder;
 pub mod dsp;
+pub mod gapless;
+pub mod ring_buffer;
 pub mod stream_source;
 
-use anyhow::Result;
-use crossbeam_channel::{self as channel, Receiver, Sender};
-use decoder::{open_decode_file, open_decode_prefetched, open_decode_session, DecodeControl};
+use anyhow::{anyhow, Result};
+use crossbeam_channel::{self as channel, Receiver, Sender, TrySendError};
+use decoder::{
+    open_decode_file_cancellable, open_decode_prefetched, open_decode_session_cancellable,
+    DecodeControl, OpenedStream,
+};
 use dsp::{DspSource, SharedDsp, VISUALIZER_BANDS};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use stream_source::BufferedHttpStream;
 use tracing::{error, info, warn};
+
+const COMMAND_CHANNEL_CAPACITY: usize = 256;
+const DEVICE_HEALTH_INTERVAL: Duration = Duration::from_millis(1000);
+const RECOVERY_BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 4000, 5000];
 
 pub fn list_output_devices() -> Vec<String> {
     let host = rodio::cpal::default_host();
@@ -23,22 +33,92 @@ pub fn list_output_devices() -> Vec<String> {
     }
 }
 
-fn open_output_stream(device_name: Option<&str>) -> Result<(OutputStream, OutputStreamHandle)> {
+fn default_output_device_name() -> Option<String> {
+    let host = rodio::cpal::default_host();
+    host.default_output_device().and_then(|d| d.name().ok())
+}
+
+struct ActiveOutput {
+    _stream: OutputStream,
+    handle: OutputStreamHandle,
+    device_name: Option<String>,
+}
+
+fn open_output_stream_validated(device_name: Option<&str>) -> Result<ActiveOutput> {
     if let Some(target) = device_name.filter(|s| !s.trim().is_empty()) {
         let host = rodio::cpal::default_host();
-        if let Ok(devs) = host.output_devices() {
-            for dev in devs {
-                if dev.name().ok().as_deref() == Some(target) {
-                    if let Ok(pair) = OutputStream::try_from_device(&dev) {
-                        info!("Opened audio output device: {target}");
-                        return Ok(pair);
-                    }
-                }
+        let devs = host
+            .output_devices()
+            .map_err(|e| anyhow!("Failed to enumerate audio output devices: {e}"))?;
+        for dev in devs {
+            if dev.name().ok().as_deref() == Some(target) {
+                let (stream, handle) = OutputStream::try_from_device(&dev)?;
+                // Validate that a Sink can actually be created on this output handle
+                let _probe = Sink::try_new(&handle)?;
+                info!("Opened audio output device: {target}");
+                return Ok(ActiveOutput {
+                    _stream: stream,
+                    handle,
+                    device_name: Some(target.to_string()),
+                });
             }
         }
-        warn!("Requested audio device '{target}' not found, falling back to default");
+        return Err(anyhow!(
+            "Requested audio output device '{target}' not found"
+        ));
     }
-    Ok(OutputStream::try_default()?)
+
+    let (stream, handle) = OutputStream::try_default()?;
+    let _probe = Sink::try_new(&handle)?;
+    let actual_name = default_output_device_name();
+    info!(
+        device = actual_name.as_deref().unwrap_or("default"),
+        "Opened default audio output device"
+    );
+    Ok(ActiveOutput {
+        _stream: stream,
+        handle,
+        device_name: actual_name,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioDeviceState {
+    #[default]
+    Ready,
+    Unavailable,
+    Recovering,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioErrorKind {
+    StreamExpired,
+    DeviceUnavailable,
+    Network,
+    Decode,
+    Other,
+}
+
+fn classify_error_kind(msg: &str) -> AudioErrorKind {
+    if msg.contains("401")
+        || msg.contains("403")
+        || msg.contains("expired or forbidden")
+        || msg.contains("Stream URL expired")
+    {
+        AudioErrorKind::StreamExpired
+    } else if msg.contains("device") || msg.contains("Device") {
+        AudioErrorKind::DeviceUnavailable
+    } else if msg.contains("HTTP")
+        || msg.contains("network")
+        || msg.contains("Stream read error")
+        || msg.contains("Truncated")
+    {
+        AudioErrorKind::Network
+    } else if msg.contains("decode") || msg.contains("probe") || msg.contains("Symphonia") {
+        AudioErrorKind::Decode
+    } else {
+        AudioErrorKind::Other
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -48,6 +128,10 @@ pub struct AudioStatus {
     pub is_finished: bool,
     pub has_track: bool,
     pub last_error: Option<String>,
+    pub last_error_kind: Option<AudioErrorKind>,
+    pub device_state: AudioDeviceState,
+    pub active_device: Option<String>,
+    pub underrun_samples: u64,
 }
 
 struct PrefetchedTrack {
@@ -101,13 +185,14 @@ impl AudioEngine {
     #[cfg(feature = "ui-tests")]
     pub fn silent_for_ui_tests() -> Self {
         Self {
-            tx: channel::unbounded().0,
+            tx: channel::bounded(16).0,
             status: Default::default(),
             dsp: SharedDsp::new(),
         }
     }
+
     pub fn new() -> Result<Self> {
-        let (tx, rx) = channel::unbounded::<AudioCommand>();
+        let (tx, rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
         let status = Arc::new(Mutex::new(AudioStatus::default()));
         let dsp = SharedDsp::new();
         let status_clone = status.clone();
@@ -120,6 +205,21 @@ impl AudioEngine {
             })?;
 
         Ok(Self { tx, status, dsp })
+    }
+
+    fn send_cmd(&self, cmd: AudioCommand) {
+        if let Err(err) = self.tx.try_send(cmd) {
+            match err {
+                TrySendError::Full(_) => {
+                    warn!(
+                        "Audio command queue full ({COMMAND_CHANNEL_CAPACITY}); dropping command"
+                    );
+                }
+                TrySendError::Disconnected(_) => {
+                    warn!("Audio command queue disconnected");
+                }
+            }
+        }
     }
 
     pub fn load_and_play(
@@ -142,6 +242,7 @@ impl AudioEngine {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn load_and_play_with_id(
         &self,
         video_id: Option<String>,
@@ -152,7 +253,7 @@ impl AudioEngine {
         amplitude: f32,
         muted: bool,
     ) {
-        let _ = self.tx.send(AudioCommand::LoadAndPlay {
+        self.send_cmd(AudioCommand::LoadAndPlay {
             video_id,
             url,
             mime_type,
@@ -164,7 +265,7 @@ impl AudioEngine {
     }
 
     pub fn load_file_and_play(&self, path: PathBuf, amplitude: f32, muted: bool) {
-        let _ = self.tx.send(AudioCommand::LoadFileAndPlay {
+        self.send_cmd(AudioCommand::LoadFileAndPlay {
             path,
             amplitude,
             muted,
@@ -179,7 +280,7 @@ impl AudioEngine {
         user_agent: String,
         content_length: Option<u64>,
     ) {
-        let _ = self.tx.send(AudioCommand::Prefetch {
+        self.send_cmd(AudioCommand::Prefetch {
             video_id,
             url,
             mime_type,
@@ -189,33 +290,31 @@ impl AudioEngine {
     }
 
     pub fn play(&self) {
-        let _ = self.tx.send(AudioCommand::Play);
+        self.send_cmd(AudioCommand::Play);
     }
 
     pub fn pause(&self) {
-        let _ = self.tx.send(AudioCommand::Pause);
+        self.send_cmd(AudioCommand::Pause);
     }
 
     pub fn stop(&self) {
-        let _ = self.tx.send(AudioCommand::Stop);
+        self.send_cmd(AudioCommand::Stop);
     }
 
     pub fn seek(&self, seconds: f64) {
-        let _ = self.tx.send(AudioCommand::Seek(seconds.max(0.0)));
+        self.send_cmd(AudioCommand::Seek(seconds.max(0.0)));
     }
 
     pub fn set_volume(&self, amplitude: f32) {
-        let _ = self
-            .tx
-            .send(AudioCommand::SetVolume(amplitude.clamp(0.0, 1.5)));
+        self.send_cmd(AudioCommand::SetVolume(amplitude.clamp(0.0, 1.5)));
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let _ = self.tx.send(AudioCommand::SetMuted(muted));
+        self.send_cmd(AudioCommand::SetMuted(muted));
     }
 
     pub fn set_speed(&self, speed: f32) {
-        let _ = self.tx.send(AudioCommand::SetSpeed(speed.clamp(0.5, 2.0)));
+        self.send_cmd(AudioCommand::SetSpeed(speed.clamp(0.5, 2.0)));
     }
 
     pub fn set_equalizer(&self, enabled: bool, bands_db: [f32; 10]) {
@@ -231,13 +330,11 @@ impl AudioEngine {
     }
 
     pub fn set_crossfade_secs(&self, secs: f32) {
-        let _ = self
-            .tx
-            .send(AudioCommand::SetCrossfadeSecs(secs.clamp(0.0, 12.0)));
+        self.send_cmd(AudioCommand::SetCrossfadeSecs(secs.clamp(0.0, 12.0)));
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {
-        let _ = self.tx.send(AudioCommand::SetOutputDevice(device_name));
+        self.send_cmd(AudioCommand::SetOutputDevice(device_name));
     }
 
     pub fn tempo(&self) -> Option<f32> {
@@ -259,7 +356,7 @@ enum OpenResult {
     Prefetch(PrefetchedTrack),
     Ready {
         generation: u64,
-        opened: decoder::OpenedStream,
+        opened: Box<OpenedStream>,
     },
     Failed {
         generation: u64,
@@ -267,37 +364,509 @@ enum OpenResult {
     },
 }
 
+struct SlotState<J> {
+    pending: Option<J>,
+    closed: bool,
+}
+
+/// Single-thread worker with latest-wins slot semantics so rapid skips never spawn unbounded threads.
+struct LatestSlotWorker<J: Send + 'static> {
+    shared: Arc<(Mutex<SlotState<J>>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl<J: Send + 'static> LatestSlotWorker<J> {
+    fn spawn<F>(name: &str, mut handler: F) -> Result<Self>
+    where
+        F: FnMut(J) + Send + 'static,
+    {
+        let shared = Arc::new((
+            Mutex::new(SlotState {
+                pending: None,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = shared.clone();
+        let handle = std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                        loop {
+                            if guard.closed {
+                                return;
+                            }
+                            if let Some(j) = guard.pending.take() {
+                                break j;
+                            }
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    handler(job);
+                }
+            })?;
+        Ok(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn submit(&self, job: J) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.pending = Some(job);
+            cvar.notify_one();
+        }
+    }
+
+    fn shutdown(mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut guard) = lock.lock() {
+            guard.closed = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+enum OpenJob {
+    Network {
+        generation: u64,
+        url: String,
+        mime_type: String,
+        user_agent: String,
+        content_length: Option<u64>,
+        prefetched: Option<PrefetchedTrack>,
+        cancel: Arc<AtomicBool>,
+    },
+    File {
+        generation: u64,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    #[allow(dead_code)]
+    Prefetched {
+        generation: u64,
+        stream: BufferedHttpStream,
+        mime_type: String,
+        cancel: Arc<AtomicBool>,
+    },
+}
+
+struct PrefetchJob {
+    video_id: String,
+    url: String,
+    mime_type: String,
+    user_agent: String,
+    content_length: Option<u64>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum CurrentTrackSource {
+    Network {
+        url: String,
+        mime_type: String,
+        user_agent: String,
+        content_length: Option<u64>,
+        stream_template: Option<BufferedHttpStream>,
+    },
+    File {
+        path: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct FadeRamp {
+    total_frames: u64,
+    elapsed_frames: u64,
+    channels: u16,
+    last_played_samples: u64,
+    fade_in: bool,
+}
+
+impl FadeRamp {
+    fn new(
+        duration: Duration,
+        sample_rate: u32,
+        channels: u16,
+        initial_played_samples: u64,
+        fade_in: bool,
+    ) -> Self {
+        let total_frames =
+            ((duration.as_secs_f64() * sample_rate.max(1) as f64).round() as u64).max(1);
+        Self {
+            total_frames,
+            elapsed_frames: 0,
+            channels: channels.max(1),
+            last_played_samples: initial_played_samples,
+            fade_in,
+        }
+    }
+
+    fn advance_from_samples(&mut self, played_samples: u64, is_paused: bool) {
+        if is_paused {
+            self.last_played_samples = played_samples;
+            return;
+        }
+        let delta_samples = played_samples.saturating_sub(self.last_played_samples);
+        let delta_frames = delta_samples / self.channels as u64;
+        if delta_frames > 0 {
+            self.elapsed_frames = self
+                .elapsed_frames
+                .saturating_add(delta_frames)
+                .min(self.total_frames);
+            self.last_played_samples = played_samples;
+        }
+    }
+
+    fn progress(&self) -> f32 {
+        (self.elapsed_frames as f32 / self.total_frames as f32).clamp(0.0, 1.0)
+    }
+
+    fn gain(&self) -> f32 {
+        let p = self.progress();
+        if self.fade_in {
+            p
+        } else {
+            1.0 - p
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.elapsed_frames >= self.total_frames
+    }
+}
+
+struct FadingOutBranch {
+    sink: Sink,
+    control: Option<Arc<DecodeControl>>,
+    ramp: FadeRamp,
+}
+
+#[inline]
+fn effective_volume(amplitude: f32, muted: bool, ramp_gain: f32) -> f32 {
+    if muted {
+        0.0
+    } else {
+        (amplitude * ramp_gain).clamp(0.0, 1.5)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecoveryBackoff {
+    state: AudioDeviceState,
+    attempt: usize,
+    next_retry_at: Option<Instant>,
+}
+
+impl RecoveryBackoff {
+    fn new_ready() -> Self {
+        Self {
+            state: AudioDeviceState::Ready,
+            attempt: 0,
+            next_retry_at: None,
+        }
+    }
+
+    fn mark_unavailable(&mut self, now: Instant) {
+        self.state = AudioDeviceState::Unavailable;
+        self.attempt = 0;
+        let delay = Duration::from_millis(RECOVERY_BACKOFF_MS[0]);
+        self.next_retry_at = Some(now + delay);
+    }
+
+    fn should_retry(&self, now: Instant) -> bool {
+        self.next_retry_at.is_some_and(|t| now >= t)
+    }
+
+    fn begin_recover(&mut self) {
+        self.state = AudioDeviceState::Recovering;
+    }
+
+    fn mark_ready(&mut self) {
+        self.state = AudioDeviceState::Ready;
+        self.attempt = 0;
+        self.next_retry_at = None;
+    }
+
+    fn mark_failed(&mut self, now: Instant) {
+        self.state = AudioDeviceState::Unavailable;
+        self.attempt = (self.attempt + 1).min(RECOVERY_BACKOFF_MS.len() - 1);
+        let delay = Duration::from_millis(RECOVERY_BACKOFF_MS[self.attempt]);
+        self.next_retry_at = Some(now + delay);
+    }
+}
+
+fn is_output_healthy(active: &ActiveOutput, desired_device: Option<&str>) -> bool {
+    match desired_device {
+        Some(target) => list_output_devices().iter().any(|name| name == target),
+        None => {
+            let current_default = default_output_device_name();
+            match (&active.device_name, &current_default) {
+                (Some(active_name), Some(def_name)) => active_name == def_name,
+                (None, None) => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn cancel_token(slot: &mut Option<Arc<AtomicBool>>) {
+    if let Some(tok) = slot.take() {
+        tok.store(true, Ordering::Release);
+    }
+}
+
+fn submit_reopen_track(
+    source: &CurrentTrackSource,
+    generation: u64,
+    open_worker: &LatestSlotWorker<OpenJob>,
+    active_open_cancel: &mut Option<Arc<AtomicBool>>,
+) {
+    cancel_token(active_open_cancel);
+    let cancel = Arc::new(AtomicBool::new(false));
+    *active_open_cancel = Some(cancel.clone());
+    match source {
+        CurrentTrackSource::Network {
+            url,
+            mime_type,
+            user_agent,
+            content_length,
+            stream_template,
+        } => {
+            if let Some(tpl) = stream_template {
+                open_worker.submit(OpenJob::Prefetched {
+                    generation,
+                    stream: tpl.clone_at_start(),
+                    mime_type: mime_type.clone(),
+                    cancel,
+                });
+            } else {
+                open_worker.submit(OpenJob::Network {
+                    generation,
+                    url: url.clone(),
+                    mime_type: mime_type.clone(),
+                    user_agent: user_agent.clone(),
+                    content_length: *content_length,
+                    prefetched: None,
+                    cancel,
+                });
+            }
+        }
+        CurrentTrackSource::File { path } => {
+            open_worker.submit(OpenJob::File {
+                generation,
+                path: path.clone(),
+                cancel,
+            });
+        }
+    }
+}
+
 fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>, dsp: SharedDsp) {
-    let (mut _stream, mut stream_handle) = match open_output_stream(None) {
-        Ok(pair) => pair,
+    let mut desired_device: Option<String> = None;
+    let mut recovery = RecoveryBackoff::new_ready();
+    let mut output: Option<ActiveOutput> = match open_output_stream_validated(None) {
+        Ok(out) => {
+            if let Ok(mut s) = status.lock() {
+                s.device_state = AudioDeviceState::Ready;
+                s.active_device = out.device_name.clone();
+            }
+            Some(out)
+        }
         Err(e) => {
             error!("Failed to initialize audio output device: {e}");
+            recovery.mark_unavailable(Instant::now());
             if let Ok(mut s) = status.lock() {
+                s.device_state = AudioDeviceState::Unavailable;
                 s.last_error = Some(format!("Audio device error: {e}"));
+                s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
             }
-            return;
+            None
         }
     };
 
     let (open_tx, open_rx) = channel::unbounded::<OpenResult>();
+    let open_tx_worker = open_tx.clone();
+    let open_worker = match LatestSlotWorker::spawn("ytmd-stream-open-worker", move |job| {
+        let (generation, res) = match job {
+            OpenJob::Network {
+                generation,
+                url,
+                mime_type,
+                user_agent,
+                content_length,
+                prefetched,
+                cancel,
+            } => {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = if let Some(pf) = prefetched {
+                    info!("Using prefetched audio stream for instant start");
+                    let pf_cancel = pf.cancel.clone();
+                    match open_decode_prefetched(pf.stream, pf.mime_type, cancel.clone()) {
+                        Ok(opened) => Ok(opened),
+                        Err(pf_err) => {
+                            if cancel.load(Ordering::Acquire) {
+                                return;
+                            }
+                            warn!("Prefetched stream failed to probe ({pf_err:#}); falling back to fresh URL");
+                            pf_cancel.store(true, Ordering::Release);
+                            open_decode_session_cancellable(
+                                url,
+                                mime_type,
+                                user_agent,
+                                content_length,
+                                cancel.clone(),
+                            )
+                        }
+                    }
+                } else {
+                    open_decode_session_cancellable(
+                        url,
+                        mime_type,
+                        user_agent,
+                        content_length,
+                        cancel.clone(),
+                    )
+                };
+                if cancel.load(Ordering::Acquire) {
+                    if let Ok(opened) = res {
+                        opened.control.cancel();
+                    }
+                    return;
+                }
+                (generation, res)
+            }
+            OpenJob::File {
+                generation,
+                path,
+                cancel,
+            } => {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = open_decode_file_cancellable(path, cancel.clone());
+                if cancel.load(Ordering::Acquire) {
+                    if let Ok(opened) = res {
+                        opened.control.cancel();
+                    }
+                    return;
+                }
+                (generation, res)
+            }
+            OpenJob::Prefetched {
+                generation,
+                stream,
+                mime_type,
+                cancel,
+            } => {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                let res = open_decode_prefetched(stream, mime_type, cancel.clone());
+                if cancel.load(Ordering::Acquire) {
+                    if let Ok(opened) = res {
+                        opened.control.cancel();
+                    }
+                    return;
+                }
+                (generation, res)
+            }
+        };
+
+        let msg = match res {
+            Ok(opened) => OpenResult::Ready {
+                generation,
+                opened: Box::new(opened),
+            },
+            Err(e) => OpenResult::Failed {
+                generation,
+                error: format!("{e:#}"),
+            },
+        };
+        if open_tx_worker.send(msg).is_err() {
+            warn!("Failed to deliver open result to audio supervisor");
+        }
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            error!("Failed to spawn audio open worker: {e}");
+            return;
+        }
+    };
+
+    let prefetch_tx = open_tx;
+    let prefetch_worker =
+        match LatestSlotWorker::spawn("ytmd-prefetch-open-worker", move |job: PrefetchJob| {
+            if job.cancel.load(Ordering::Acquire) {
+                return;
+            }
+            match BufferedHttpStream::open_url(
+                job.url,
+                job.user_agent,
+                job.content_length,
+                job.cancel.clone(),
+            ) {
+                Ok(stream) => {
+                    if job.cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let result = OpenResult::Prefetch(PrefetchedTrack {
+                        video_id: job.video_id,
+                        mime_type: job.mime_type,
+                        stream,
+                        cancel: job.cancel.clone(),
+                    });
+                    if prefetch_tx.send(result).is_err() {
+                        job.cancel.store(true, Ordering::Release);
+                    }
+                }
+                Err(err) => warn!(%err, "Prefetch failed"),
+            }
+        }) {
+            Ok(w) => w,
+            Err(e) => {
+                open_worker.shutdown();
+                error!("Failed to spawn audio prefetch worker: {e}");
+                return;
+            }
+        };
+
     let mut sink: Option<Sink> = None;
     let mut decode_ctrl: Option<Arc<DecodeControl>> = None;
-    let mut fading_out: Option<(Sink, Option<Arc<DecodeControl>>, Instant, Duration, f32)> = None;
-    let mut fade_in: Option<(Instant, Duration)> = None;
+    let mut fading_out: Option<FadingOutBranch> = None;
+    let mut fade_in: Option<FadeRamp> = None;
     let mut prefetched: Option<PrefetchedTrack> = None;
+    let mut current_track: Option<CurrentTrackSource> = None;
     let mut current_amplitude: f32 = 0.8;
     let mut current_muted: bool = false;
     let mut current_speed: f32 = 1.0;
     let mut crossfade_secs: f32 = 0.0;
     let mut track_loaded = false;
     let mut pending_pause = false;
-    let mut pending_seek = None;
+    let mut pending_seek: Option<f64> = None;
     let mut finished_emitted = false;
     let mut generation: u64 = 0;
 
     let mut pending_cmd: Option<AudioCommand> = None;
-    let mut pending_open = None;
-    let mut fetching: Option<Arc<AtomicBool>> = None;
+    let mut pending_open: Option<OpenResult> = None;
+    let mut active_open_cancel: Option<Arc<AtomicBool>> = None;
+    let mut active_prefetch_cancel: Option<Arc<AtomicBool>> = None;
+    let mut last_health_check = Instant::now();
 
     loop {
         while let Some(cmd) = pending_cmd.take().or_else(|| rx.try_recv().ok()) {
@@ -311,9 +880,8 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     amplitude,
                     muted,
                 } => {
-                    if let Some(stop) = fetching.take() {
-                        stop.store(true, Ordering::Release);
-                    }
+                    cancel_token(&mut active_prefetch_cancel);
+                    cancel_token(&mut active_open_cancel);
                     generation += 1;
                     let this_gen = generation;
                     pending_pause = false;
@@ -321,29 +889,44 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     current_amplitude = amplitude;
                     current_muted = muted;
 
-                    if let Some((old_fade_sink, old_fade_ctrl, _, _, _)) = fading_out.take() {
-                        if let Some(c) = old_fade_ctrl {
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(c) = old_fade.control {
                             c.cancel();
                         }
-                        old_fade_sink.stop();
+                        old_fade.sink.stop();
                     }
                     fade_in = None;
 
-                    if crossfade_secs > 0.05 && track_loaded {
+                    if crossfade_secs > 0.05 && track_loaded && output.is_some() {
                         if let Some(old_sink) = sink.take() {
                             let old_ctrl = decode_ctrl.take();
-                            let start_vol = if current_muted {
-                                0.0
-                            } else {
-                                current_amplitude
-                            };
-                            fading_out = Some((
-                                old_sink,
-                                old_ctrl,
-                                Instant::now(),
+                            let (sr, ch, played) = old_ctrl
+                                .as_ref()
+                                .map(|c| {
+                                    (
+                                        c.sample_rate,
+                                        c.channels,
+                                        c.played_samples.load(Ordering::Relaxed),
+                                    )
+                                })
+                                .unwrap_or((48_000, 2, 0));
+                            let ramp = FadeRamp::new(
                                 Duration::from_secs_f32(crossfade_secs),
-                                start_vol,
+                                sr,
+                                ch,
+                                played,
+                                false,
+                            );
+                            old_sink.set_volume(effective_volume(
+                                current_amplitude,
+                                current_muted,
+                                ramp.gain(),
                             ));
+                            fading_out = Some(FadingOutBranch {
+                                sink: old_sink,
+                                control: old_ctrl,
+                                ramp,
+                            });
                         }
                     } else {
                         if let Some(old_ctrl) = decode_ctrl.take() {
@@ -353,25 +936,33 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             old_sink.stop();
                         }
                     }
+
                     dsp.clear_spectrum();
                     track_loaded = false;
                     finished_emitted = false;
+                    current_track = Some(CurrentTrackSource::Network {
+                        url: url.clone(),
+                        mime_type: mime_type.clone(),
+                        user_agent: user_agent.clone(),
+                        content_length,
+                        stream_template: None,
+                    });
 
                     if let Ok(mut s) = status.lock() {
                         s.last_error = None;
+                        s.last_error_kind = None;
                         s.has_track = false;
                         s.is_playing = false;
                         s.is_finished = false;
                         s.position_secs = 0.0;
                     }
 
-                    // Check if we already prefetched this exact video_id (and it hasn't errored)
                     let matched_prefetch = match (&video_id, &prefetched) {
                         (Some(vid), Some(pf)) if &pf.video_id == vid => {
                             let pf = prefetched.take().unwrap();
                             if pf.stream.has_error() {
                                 warn!(video_id = %vid, "Discarding prefetched stream that encountered an error");
-                                pf.cancel.store(true, Ordering::SeqCst);
+                                pf.cancel.store(true, Ordering::Release);
                                 None
                             } else {
                                 Some(pf)
@@ -383,49 +974,26 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     if let Some(old) = prefetched.take() {
                         old.cancel.store(true, Ordering::Release);
                     }
-                    let tx_clone = open_tx.clone();
-                    std::thread::Builder::new()
-                        .name("ytmd-stream-open".into())
-                        .spawn(move || {
-                            let res = if let Some(pf) = matched_prefetch {
-                                info!("Using prefetched audio stream for instant start");
-                                let pf_cancel = pf.cancel.clone();
-                                match open_decode_prefetched(pf.stream, pf.mime_type, pf.cancel) {
-                                    Ok(opened) => Ok(opened),
-                                    Err(pf_err) => {
-                                        warn!("Prefetched stream failed to probe ({pf_err:#}); falling back to fresh URL");
-                                        pf_cancel.store(true, Ordering::SeqCst);
-                                        open_decode_session(url, mime_type, user_agent, content_length)
-                                    }
-                                }
-                            } else {
-                                open_decode_session(url, mime_type, user_agent, content_length)
-                            };
-                            match res {
-                                Ok(opened) => {
-                                    let _ = tx_clone.send(OpenResult::Ready {
-                                        generation: this_gen,
-                                        opened,
-                                    });
-                                }
-                                Err(e) => {
-                                    let _ = tx_clone.send(OpenResult::Failed {
-                                        generation: this_gen,
-                                        error: format!("{e:#}"),
-                                    });
-                                }
-                            }
-                        })
-                        .ok();
+
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_open_cancel = Some(cancel.clone());
+                    open_worker.submit(OpenJob::Network {
+                        generation: this_gen,
+                        url,
+                        mime_type,
+                        user_agent,
+                        content_length,
+                        prefetched: matched_prefetch,
+                        cancel,
+                    });
                 }
                 AudioCommand::LoadFileAndPlay {
                     path,
                     amplitude,
                     muted,
                 } => {
-                    if let Some(stop) = fetching.take() {
-                        stop.store(true, Ordering::Release);
-                    }
+                    cancel_token(&mut active_prefetch_cancel);
+                    cancel_token(&mut active_open_cancel);
                     generation += 1;
                     let this_gen = generation;
                     pending_pause = false;
@@ -433,29 +1001,44 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     current_amplitude = amplitude;
                     current_muted = muted;
 
-                    if let Some((old_fade_sink, old_fade_ctrl, _, _, _)) = fading_out.take() {
-                        if let Some(c) = old_fade_ctrl {
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(c) = old_fade.control {
                             c.cancel();
                         }
-                        old_fade_sink.stop();
+                        old_fade.sink.stop();
                     }
                     fade_in = None;
 
-                    if crossfade_secs > 0.05 && track_loaded {
+                    if crossfade_secs > 0.05 && track_loaded && output.is_some() {
                         if let Some(old_sink) = sink.take() {
                             let old_ctrl = decode_ctrl.take();
-                            let start_vol = if current_muted {
-                                0.0
-                            } else {
-                                current_amplitude
-                            };
-                            fading_out = Some((
-                                old_sink,
-                                old_ctrl,
-                                Instant::now(),
+                            let (sr, ch, played) = old_ctrl
+                                .as_ref()
+                                .map(|c| {
+                                    (
+                                        c.sample_rate,
+                                        c.channels,
+                                        c.played_samples.load(Ordering::Relaxed),
+                                    )
+                                })
+                                .unwrap_or((48_000, 2, 0));
+                            let ramp = FadeRamp::new(
                                 Duration::from_secs_f32(crossfade_secs),
-                                start_vol,
+                                sr,
+                                ch,
+                                played,
+                                false,
+                            );
+                            old_sink.set_volume(effective_volume(
+                                current_amplitude,
+                                current_muted,
+                                ramp.gain(),
                             ));
+                            fading_out = Some(FadingOutBranch {
+                                sink: old_sink,
+                                control: old_ctrl,
+                                ramp,
+                            });
                         }
                     } else {
                         if let Some(old_ctrl) = decode_ctrl.take() {
@@ -465,12 +1048,15 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             old_sink.stop();
                         }
                     }
+
                     dsp.clear_spectrum();
                     track_loaded = false;
                     finished_emitted = false;
+                    current_track = Some(CurrentTrackSource::File { path: path.clone() });
 
                     if let Ok(mut s) = status.lock() {
                         s.last_error = None;
+                        s.last_error_kind = None;
                         s.has_track = false;
                         s.is_playing = false;
                         s.is_finished = false;
@@ -480,24 +1066,14 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     if let Some(old) = prefetched.take() {
                         old.cancel.store(true, Ordering::Release);
                     }
-                    let tx_clone = open_tx.clone();
-                    std::thread::Builder::new()
-                        .name("ytmd-file-open".into())
-                        .spawn(move || match open_decode_file(path) {
-                            Ok(opened) => {
-                                let _ = tx_clone.send(OpenResult::Ready {
-                                    generation: this_gen,
-                                    opened,
-                                });
-                            }
-                            Err(e) => {
-                                let _ = tx_clone.send(OpenResult::Failed {
-                                    generation: this_gen,
-                                    error: format!("{e:#}"),
-                                });
-                            }
-                        })
-                        .ok();
+
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    active_open_cancel = Some(cancel.clone());
+                    open_worker.submit(OpenJob::File {
+                        generation: this_gen,
+                        path,
+                        cancel,
+                    });
                 }
                 AudioCommand::Prefetch {
                     video_id,
@@ -506,7 +1082,6 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     user_agent,
                     content_length,
                 } => {
-                    // Long tracks (>6 MB) use PagedStreamReader; skip RAM prefetching them
                     if content_length
                         .map(|len| len > 6 * 1024 * 1024)
                         .unwrap_or(false)
@@ -518,56 +1093,44 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             prefetched = Some(old);
                             continue;
                         }
-                        old.cancel.store(true, Ordering::SeqCst);
+                        old.cancel.store(true, Ordering::Release);
                     }
+                    cancel_token(&mut active_prefetch_cancel);
                     let cancel = Arc::new(AtomicBool::new(false));
-                    if let Some(old) = fetching.replace(cancel.clone()) {
-                        old.store(true, Ordering::Release);
-                    }
-                    let tx = open_tx.clone();
-                    if let Err(err) = std::thread::Builder::new()
-                        .name("ytmd-prefetch-open".into())
-                        .spawn(move || {
-                            match BufferedHttpStream::open_url(
-                                url,
-                                user_agent,
-                                content_length,
-                                cancel.clone(),
-                            ) {
-                                Ok(stream) => {
-                                    if cancel.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                    let result = OpenResult::Prefetch(PrefetchedTrack {
-                                        video_id,
-                                        mime_type,
-                                        stream,
-                                        cancel: cancel.clone(),
-                                    });
-                                    if tx.send(result).is_err() {
-                                        cancel.store(true, Ordering::Release);
-                                    }
-                                }
-                                Err(err) => warn!(%err,"Prefetch failed"),
-                            }
-                        })
-                    {
-                        warn!(%err,"Cannot schedule prefetch");
-                    }
+                    active_prefetch_cancel = Some(cancel.clone());
+                    prefetch_worker.submit(PrefetchJob {
+                        video_id,
+                        url,
+                        mime_type,
+                        user_agent,
+                        content_length,
+                        cancel,
+                    });
                 }
                 AudioCommand::Play => {
                     pending_pause = false;
-                    if let Some((s, ..)) = &fading_out {
-                        s.play();
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            branch.ramp.gain(),
+                        ));
+                        branch.sink.play();
                     }
                     if let Some(ref s) = sink {
+                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                        s.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            ramp_gain,
+                        ));
                         s.play();
                     }
                 }
                 AudioCommand::Pause => {
                     pending_pause = true;
-                    if let Some((s, ..)) = &fading_out {
-                        s.pause();
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.pause();
                     }
                     if let Some(ref s) = sink {
                         s.pause();
@@ -578,15 +1141,17 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     if let Some(old) = prefetched.take() {
                         old.cancel.store(true, Ordering::Release);
                     }
-                    if let Some(stop) = fetching.take() {
-                        stop.store(true, Ordering::Release);
-                    }
+                    cancel_token(&mut active_prefetch_cancel);
+                    cancel_token(&mut active_open_cancel);
                     generation += 1;
-                    if let Some((old_fade_sink, old_fade_ctrl, _, _, _)) = fading_out.take() {
-                        if let Some(c) = old_fade_ctrl {
+                    current_track = None;
+                    pending_seek = None;
+                    pending_pause = false;
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(c) = old_fade.control {
                             c.cancel();
                         }
-                        old_fade_sink.stop();
+                        old_fade.sink.stop();
                     }
                     fade_in = None;
                     if let Some(old_ctrl) = decode_ctrl.take() {
@@ -614,22 +1179,38 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                 }
                 AudioCommand::SetVolume(amp) => {
                     current_amplitude = amp;
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            branch.ramp.gain(),
+                        ));
+                    }
                     if let Some(ref s) = sink {
-                        s.set_volume(if current_muted {
-                            0.0
-                        } else {
-                            current_amplitude
-                        });
+                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                        s.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            ramp_gain,
+                        ));
                     }
                 }
                 AudioCommand::SetMuted(muted) => {
                     current_muted = muted;
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            branch.ramp.gain(),
+                        ));
+                    }
                     if let Some(ref s) = sink {
-                        s.set_volume(if current_muted {
-                            0.0
-                        } else {
-                            current_amplitude
-                        });
+                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                        s.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            ramp_gain,
+                        ));
                     }
                 }
                 AudioCommand::SetSpeed(speed) => {
@@ -642,14 +1223,151 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     crossfade_secs = secs.clamp(0.0, 12.0);
                 }
                 AudioCommand::SetOutputDevice(dev_name) => {
-                    match open_output_stream(dev_name.as_deref()) {
-                        Ok((new_stream, new_handle)) => {
-                            _stream = new_stream;
-                            stream_handle = new_handle;
+                    desired_device = dev_name.filter(|s| !s.trim().is_empty());
+                    match open_output_stream_validated(desired_device.as_deref()) {
+                        Ok(new_output) => {
+                            let new_name = new_output.device_name.clone();
+                            let was_paused = pending_pause
+                                || sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
+                            let resume_pos = decode_ctrl
+                                .as_ref()
+                                .map(|c| c.position_secs())
+                                .or(pending_seek);
+
+                            if let Some(old_fade) = fading_out.take() {
+                                if let Some(c) = old_fade.control {
+                                    c.cancel();
+                                }
+                                old_fade.sink.stop();
+                            }
+                            fade_in = None;
+
+                            if track_loaded || decode_ctrl.is_some() {
+                                if let Some(old_ctrl) = decode_ctrl.take() {
+                                    old_ctrl.cancel();
+                                }
+                                if let Some(old_sink) = sink.take() {
+                                    old_sink.stop();
+                                }
+                                output = Some(new_output);
+                                recovery.mark_ready();
+
+                                if let Some(ref src) = current_track {
+                                    generation += 1;
+                                    pending_seek = resume_pos;
+                                    pending_pause = was_paused;
+                                    track_loaded = false;
+                                    finished_emitted = false;
+                                    submit_reopen_track(
+                                        src,
+                                        generation,
+                                        &open_worker,
+                                        &mut active_open_cancel,
+                                    );
+                                }
+                            } else {
+                                output = Some(new_output);
+                                recovery.mark_ready();
+                            }
+
+                            if let Ok(mut s) = status.lock() {
+                                s.device_state = AudioDeviceState::Ready;
+                                s.active_device = new_name;
+                                s.last_error = None;
+                                s.last_error_kind = None;
+                            }
                         }
                         Err(e) => {
                             error!("Failed to switch audio output device: {e}");
+                            if output.is_none() {
+                                recovery.mark_unavailable(Instant::now());
+                            }
+                            if let Ok(mut s) = status.lock() {
+                                s.last_error = Some(format!("Audio device switch failed: {e}"));
+                                s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
+                            }
                         }
+                    }
+                }
+            }
+        }
+
+        // Check device health periodically or attempt recovery if unavailable
+        let now = Instant::now();
+        if let Some(ref active_out) = output {
+            if now.duration_since(last_health_check) >= DEVICE_HEALTH_INTERVAL {
+                last_health_check = now;
+                if !is_output_healthy(active_out, desired_device.as_deref()) {
+                    warn!(
+                        device = active_out.device_name.as_deref().unwrap_or("default"),
+                        "Active audio output device disconnected or changed"
+                    );
+                    if track_loaded {
+                        let resume_pos = decode_ctrl
+                            .as_ref()
+                            .map(|c| c.position_secs())
+                            .or(pending_seek);
+                        pending_seek = resume_pos;
+                        // Never unexpectedly play through speakers when headphones disconnect
+                        pending_pause = true;
+                    }
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(c) = old_fade.control {
+                            c.cancel();
+                        }
+                        old_fade.sink.stop();
+                    }
+                    fade_in = None;
+                    if let Some(old_ctrl) = decode_ctrl.take() {
+                        old_ctrl.cancel();
+                    }
+                    if let Some(old_sink) = sink.take() {
+                        old_sink.stop();
+                    }
+                    track_loaded = false;
+                    output = None;
+                    recovery.mark_unavailable(now);
+                    if let Ok(mut s) = status.lock() {
+                        s.device_state = AudioDeviceState::Unavailable;
+                        s.active_device = None;
+                        s.is_playing = false;
+                        s.last_error = Some("Audio output device disconnected".to_string());
+                        s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
+                    }
+                }
+            }
+        } else if recovery.should_retry(now) {
+            recovery.begin_recover();
+            if let Ok(mut s) = status.lock() {
+                s.device_state = AudioDeviceState::Recovering;
+            }
+            match open_output_stream_validated(desired_device.as_deref()) {
+                Ok(new_out) => {
+                    let new_name = new_out.device_name.clone();
+                    output = Some(new_out);
+                    recovery.mark_ready();
+                    if let Ok(mut s) = status.lock() {
+                        s.device_state = AudioDeviceState::Ready;
+                        s.active_device = new_name;
+                        s.last_error = None;
+                        s.last_error_kind = None;
+                    }
+                    if let Some(ref src) = current_track {
+                        if !finished_emitted {
+                            generation += 1;
+                            submit_reopen_track(
+                                src,
+                                generation,
+                                &open_worker,
+                                &mut active_open_cancel,
+                            );
+                        }
+                    }
+                }
+                Err(_) => {
+                    recovery.mark_failed(now);
+                    if let Ok(mut s) = status.lock() {
+                        s.device_state = AudioDeviceState::Unavailable;
                     }
                 }
             }
@@ -658,11 +1376,11 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
         while let Some(res) = pending_open.take().or_else(|| open_rx.try_recv().ok()) {
             match res {
                 OpenResult::Prefetch(track) => {
-                    if fetching
+                    if active_prefetch_cancel
                         .as_ref()
                         .is_some_and(|token| Arc::ptr_eq(token, &track.cancel))
                     {
-                        fetching = None;
+                        active_prefetch_cancel = None;
                         prefetched = Some(track);
                     } else {
                         track.cancel.store(true, Ordering::Release);
@@ -672,23 +1390,50 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     generation: res_gen,
                     opened,
                 } => {
+                    let opened = *opened;
                     if res_gen != generation {
                         opened.control.cancel();
                         continue;
                     }
-                    match Sink::try_new(&stream_handle) {
+                    if let Some(CurrentTrackSource::Network {
+                        stream_template: ref mut slot,
+                        ..
+                    }) = current_track
+                    {
+                        *slot = opened.stream_template.as_ref().map(|t| t.clone_at_start());
+                    }
+
+                    let Some(ref active_out) = output else {
+                        opened.control.cancel();
+                        if let Ok(mut s) = status.lock() {
+                            s.last_error = Some("No audio output device available".to_string());
+                            s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
+                        }
+                        continue;
+                    };
+
+                    match Sink::try_new(&active_out.handle) {
                         Ok(new_sink) => {
-                            let target_vol = if current_muted {
-                                0.0
-                            } else {
-                                current_amplitude
-                            };
                             if crossfade_secs > 0.05 && fading_out.is_some() {
-                                new_sink.set_volume(0.0);
-                                fade_in =
-                                    Some((Instant::now(), Duration::from_secs_f32(crossfade_secs)));
+                                let ramp = FadeRamp::new(
+                                    Duration::from_secs_f32(crossfade_secs),
+                                    opened.control.sample_rate,
+                                    opened.control.channels,
+                                    0,
+                                    true,
+                                );
+                                new_sink.set_volume(effective_volume(
+                                    current_amplitude,
+                                    current_muted,
+                                    ramp.gain(),
+                                ));
+                                fade_in = Some(ramp);
                             } else {
-                                new_sink.set_volume(target_vol);
+                                new_sink.set_volume(effective_volume(
+                                    current_amplitude,
+                                    current_muted,
+                                    1.0,
+                                ));
                                 fade_in = None;
                             }
                             new_sink.set_speed(current_speed);
@@ -709,6 +1454,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             finished_emitted = false;
                             if let Ok(mut s) = status.lock() {
                                 s.last_error = None;
+                                s.last_error_kind = None;
                                 s.has_track = true;
                                 s.is_playing = !pending_pause;
                                 s.is_finished = false;
@@ -720,6 +1466,7 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                             opened.control.cancel();
                             error!("Failed to create audio Sink: {e}");
                             if let Ok(mut s) = status.lock() {
+                                s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
                                 s.last_error = Some(e.to_string());
                             }
                         }
@@ -734,37 +1481,51 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     }
                     error!("Failed to open audio decode session: {err_msg}");
                     if let Ok(mut s) = status.lock() {
+                        s.last_error_kind = Some(classify_error_kind(&err_msg));
                         s.last_error = Some(err_msg);
                     }
                 }
             }
         }
 
-        if let Some((ref old_sink, _, started, dur, start_vol)) = fading_out {
-            let t = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
-            if t >= 1.0 || old_sink.empty() {
-                if let Some((s, ctrl, _, _, _)) = fading_out.take() {
-                    if let Some(c) = ctrl {
+        if let Some(ref mut branch) = fading_out {
+            let is_paused = pending_pause || branch.sink.is_paused();
+            if let Some(ref ctrl) = branch.control {
+                let played = ctrl.played_samples.load(Ordering::Relaxed);
+                branch.ramp.advance_from_samples(played, is_paused);
+            }
+            if branch.ramp.is_complete() || branch.sink.empty() {
+                if let Some(finished_branch) = fading_out.take() {
+                    if let Some(c) = finished_branch.control {
                         c.cancel();
                     }
-                    s.stop();
+                    finished_branch.sink.stop();
                 }
             } else {
-                old_sink.set_volume(start_vol * (1.0 - t));
+                branch.sink.set_volume(effective_volume(
+                    current_amplitude,
+                    current_muted,
+                    branch.ramp.gain(),
+                ));
             }
         }
 
-        if let Some((started, dur)) = fade_in {
-            let t = (started.elapsed().as_secs_f32() / dur.as_secs_f32().max(0.05)).clamp(0.0, 1.0);
-            let target_vol = if current_muted {
-                0.0
-            } else {
-                current_amplitude
-            };
+        if let Some(ref mut ramp) = fade_in {
             if let Some(ref active_sink) = sink {
-                active_sink.set_volume(target_vol * t);
-            }
-            if t >= 1.0 {
+                let is_paused = pending_pause || active_sink.is_paused();
+                if let Some(ref ctrl) = decode_ctrl {
+                    let played = ctrl.played_samples.load(Ordering::Relaxed);
+                    ramp.advance_from_samples(played, is_paused);
+                }
+                active_sink.set_volume(effective_volume(
+                    current_amplitude,
+                    current_muted,
+                    ramp.gain(),
+                ));
+                if ramp.is_complete() {
+                    fade_in = None;
+                }
+            } else {
                 fade_in = None;
             }
         }
@@ -778,16 +1539,22 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                 .unwrap_or_else(|| active_sink.get_pos().as_secs_f64());
             let reached_eof = decode_ctrl.as_ref().map(|c| c.is_eof()).unwrap_or(false);
             let err = decode_ctrl.as_ref().and_then(|c| c.last_error());
+            let underruns = decode_ctrl
+                .as_ref()
+                .map(|c| c.underrun_samples())
+                .unwrap_or(0);
 
             if let Ok(mut s) = status.lock() {
                 s.position_secs = pos;
                 s.has_track = track_loaded;
                 s.is_playing = track_loaded && !is_empty && !is_paused;
+                s.underrun_samples = underruns;
                 if track_loaded && is_empty && !finished_emitted {
                     if reached_eof {
                         s.is_finished = true;
                         finished_emitted = true;
                     } else if let Some(err_msg) = err {
+                        s.last_error_kind = Some(classify_error_kind(&err_msg));
                         s.last_error = Some(err_msg);
                         finished_emitted = true;
                     }
@@ -799,21 +1566,143 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
             16
         } else if sink.is_some() && !pending_pause {
             50
+        } else if output.is_none() {
+            100
         } else {
             500
         };
         channel::select! {
-            recv(rx)->cmd=>match cmd{
-                Ok(cmd)=>pending_cmd=Some(cmd),
-                Err(_)=>{
-                    if let Some(token)=fetching.take(){token.store(true,Ordering::Release);}
-                    if let Some(old)=prefetched.take(){old.cancel.store(true,Ordering::Release);}
-                    if let Some(ctrl)=decode_ctrl.take(){ctrl.cancel();}
+            recv(rx) -> cmd => match cmd {
+                Ok(cmd) => pending_cmd = Some(cmd),
+                Err(_) => {
+                    cancel_token(&mut active_prefetch_cancel);
+                    cancel_token(&mut active_open_cancel);
+                    if let Some(old) = prefetched.take() {
+                        old.cancel.store(true, Ordering::Release);
+                    }
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(c) = old_fade.control {
+                            c.cancel();
+                        }
+                        old_fade.sink.stop();
+                    }
+                    if let Some(ctrl) = decode_ctrl.take() {
+                        ctrl.cancel();
+                    }
+                    if let Some(old_sink) = sink.take() {
+                        old_sink.stop();
+                    }
+                    open_worker.shutdown();
+                    prefetch_worker.shutdown();
                     break;
                 }
             },
-            recv(open_rx)->result=>pending_open=result.ok(),
-            default(Duration::from_millis(wait))=>{}
+            recv(open_rx) -> result => pending_open = result.ok(),
+            default(Duration::from_millis(wait)) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn fade_ramp_respects_pause_and_mute() {
+        let mut ramp_out = FadeRamp::new(Duration::from_secs(2), 48_000, 2, 0, false);
+        assert_eq!(ramp_out.gain(), 1.0);
+        assert_eq!(effective_volume(0.8, true, ramp_out.gain()), 0.0);
+
+        // Advance 1 second (48,000 stereo frames = 96,000 samples)
+        ramp_out.advance_from_samples(96_000, false);
+        assert!((ramp_out.progress() - 0.5).abs() < 1e-4);
+        assert!((ramp_out.gain() - 0.5).abs() < 1e-4);
+        assert_eq!(effective_volume(0.8, true, ramp_out.gain()), 0.0);
+        assert!((effective_volume(0.8, false, ramp_out.gain()) - 0.4).abs() < 1e-4);
+
+        // While paused, elapsed frames must stay frozen even if sample counter changes
+        ramp_out.advance_from_samples(192_000, true);
+        assert!((ramp_out.progress() - 0.5).abs() < 1e-4);
+
+        // Resume and complete remaining 1 second
+        ramp_out.advance_from_samples(288_000, false);
+        assert!(ramp_out.is_complete());
+        assert_eq!(ramp_out.gain(), 0.0);
+    }
+
+    #[test]
+    fn latest_slot_worker_cancels_stale_and_bounds_concurrency() {
+        let completed = Arc::new(AtomicUsize::new(0));
+        let last_id = Arc::new(AtomicUsize::new(0));
+        let completed_w = completed.clone();
+        let last_id_w = last_id.clone();
+
+        let worker = LatestSlotWorker::spawn(
+            "test-latest-slot",
+            move |(id, cancel): (usize, Arc<AtomicBool>)| {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                completed_w.fetch_add(1, Ordering::Relaxed);
+                last_id_w.store(id, Ordering::Release);
+            },
+        )
+        .unwrap();
+
+        let mut prev_cancel: Option<Arc<AtomicBool>> = None;
+        let mut tokens = Vec::with_capacity(200);
+        for i in 1..=200 {
+            if let Some(tok) = prev_cancel.take() {
+                tok.store(true, Ordering::Release);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            prev_cancel = Some(cancel.clone());
+            tokens.push(cancel.clone());
+            worker.submit((i, cancel));
+        }
+
+        // Wait briefly for the final job (200) to finish
+        let start = Instant::now();
+        while last_id.load(Ordering::Acquire) != 200 && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(last_id.load(Ordering::Acquire), 200);
+        assert!(tokens[..199].iter().all(|t| t.load(Ordering::Acquire)));
+        assert!(!tokens[199].load(Ordering::Acquire));
+
+        let shutdown_start = Instant::now();
+        worker.shutdown();
+        assert!(shutdown_start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn supervisor_backoff_recovers_across_50_disconnect_cycles() {
+        let mut recovery = RecoveryBackoff::new_ready();
+        assert_eq!(recovery.state, AudioDeviceState::Ready);
+
+        let base = Instant::now();
+        for cycle in 0..50 {
+            let t0 = base + Duration::from_secs(cycle * 20);
+            recovery.mark_unavailable(t0);
+            assert_eq!(recovery.state, AudioDeviceState::Unavailable);
+            assert!(!recovery.should_retry(t0 + Duration::from_millis(100)));
+            assert!(recovery.should_retry(t0 + Duration::from_millis(500)));
+
+            recovery.begin_recover();
+            assert_eq!(recovery.state, AudioDeviceState::Recovering);
+
+            // Simulate one failed retry (1000 ms backoff) before succeeding
+            recovery.mark_failed(t0 + Duration::from_millis(500));
+            assert_eq!(recovery.state, AudioDeviceState::Unavailable);
+            assert!(!recovery.should_retry(t0 + Duration::from_millis(1000)));
+            assert!(recovery.should_retry(t0 + Duration::from_millis(1500)));
+
+            recovery.begin_recover();
+            recovery.mark_ready();
+            assert_eq!(recovery.state, AudioDeviceState::Ready);
+            assert!(!recovery.should_retry(t0 + Duration::from_secs(10)));
         }
     }
 }

@@ -1,6 +1,7 @@
-use anyhow::{anyhow, Context, Result};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, USER_AGENT};
+use anyhow::{anyhow, Result};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER, USER_AGENT};
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -12,6 +13,200 @@ const CHUNK_SIZE: usize = 256 * 1024;
 const PREFETCH_CHUNK_SIZE: usize = 512 * 1024;
 const MAX_PREFETCH_AHEAD: usize = 1536 * 1024;
 const MAX_CACHED_CHUNKS: usize = 16;
+pub const MAX_RANGE_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_BUFFERED_STREAM_BYTES: usize = 12 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamFetchError {
+    InvalidRange {
+        start: u64,
+        end: u64,
+    },
+    RangeNotSatisfiable {
+        start: u64,
+        total: Option<u64>,
+    },
+    ExpiredOrForbidden {
+        status: u16,
+    },
+    RateLimited {
+        retry_after_secs: Option<u64>,
+    },
+    ServerError {
+        status: u16,
+        retry_after_secs: Option<u64>,
+    },
+    UnexpectedStatus {
+        status: u16,
+    },
+    MalformedContentRange(String),
+    PayloadTooLarge {
+        limit: u64,
+    },
+    TruncatedBody {
+        expected: u64,
+        got: u64,
+    },
+    Cancelled,
+    Network(String),
+}
+
+impl fmt::Display for StreamFetchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRange { start, end } => {
+                write!(f, "Invalid HTTP range requested: {start}-{end}")
+            }
+            Self::RangeNotSatisfiable { start, total } => {
+                write!(
+                    f,
+                    "HTTP 416 Range Not Satisfiable at offset {start} (total={total:?})"
+                )
+            }
+            Self::ExpiredOrForbidden { status } => {
+                write!(f, "Stream URL expired or forbidden (HTTP {status})")
+            }
+            Self::RateLimited { retry_after_secs } => {
+                write!(
+                    f,
+                    "Stream rate-limited (HTTP 429, retry_after={retry_after_secs:?}s)"
+                )
+            }
+            Self::ServerError {
+                status,
+                retry_after_secs,
+            } => {
+                write!(
+                    f,
+                    "Stream server error (HTTP {status}, retry_after={retry_after_secs:?}s)"
+                )
+            }
+            Self::UnexpectedStatus { status } => {
+                write!(f, "Unexpected HTTP status {status} for range request")
+            }
+            Self::MalformedContentRange(val) => {
+                write!(f, "Malformed Content-Range header: {val}")
+            }
+            Self::PayloadTooLarge { limit } => {
+                write!(f, "HTTP range payload exceeded limit of {limit} bytes")
+            }
+            Self::TruncatedBody { expected, got } => {
+                write!(
+                    f,
+                    "Truncated HTTP range body: expected {expected} bytes, got {got}"
+                )
+            }
+            Self::Cancelled => write!(f, "Stream request cancelled"),
+            Self::Network(msg) => write!(f, "Stream network error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamFetchError {}
+
+/// Strips query parameters and embedded userinfo from URLs before logging/errors.
+pub fn redact_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        return trimmed.split(['?', '#']).next().unwrap_or("").to_string();
+    };
+    let scheme = &trimmed[..scheme_end + 3];
+    let rest = &trimmed[scheme_end + 3..];
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let authority_and_path = &rest[..path_end];
+    let sanitized_rest = match authority_and_path.find('/') {
+        Some(slash) => {
+            let auth = &authority_and_path[..slash];
+            let host = auth.rsplit('@').next().unwrap_or(auth);
+            format!("{host}{}", &authority_and_path[slash..])
+        }
+        None => authority_and_path
+            .rsplit('@')
+            .next()
+            .unwrap_or(authority_and_path)
+            .to_string(),
+    };
+    if path_end < rest.len() {
+        format!("{scheme}{sanitized_rest}?<redacted>")
+    } else {
+        format!("{scheme}{sanitized_rest}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParsedContentRange {
+    Span {
+        start: u64,
+        end: u64,
+        total: Option<u64>,
+    },
+    Unsatisfiable {
+        total: Option<u64>,
+    },
+}
+
+fn parse_content_range(raw: &str) -> Result<ParsedContentRange> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .ok_or_else(|| StreamFetchError::MalformedContentRange(trimmed.to_string()))?;
+    let (range_part, total_part) = rest
+        .split_once('/')
+        .ok_or_else(|| StreamFetchError::MalformedContentRange(trimmed.to_string()))?;
+    let total = match total_part.trim() {
+        "*" => None,
+        t => Some(
+            t.parse::<u64>()
+                .map_err(|_| StreamFetchError::MalformedContentRange(trimmed.to_string()))?,
+        ),
+    };
+    if range_part.trim() == "*" {
+        return Ok(ParsedContentRange::Unsatisfiable { total });
+    }
+    let (start_s, end_s) = range_part
+        .split_once('-')
+        .ok_or_else(|| StreamFetchError::MalformedContentRange(trimmed.to_string()))?;
+    let start = start_s
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| StreamFetchError::MalformedContentRange(trimmed.to_string()))?;
+    let end = end_s
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| StreamFetchError::MalformedContentRange(trimmed.to_string()))?;
+    if start > end || total.is_some_and(|t| end >= t) {
+        return Err(StreamFetchError::MalformedContentRange(trimmed.to_string()).into());
+    }
+    Ok(ParsedContentRange::Span { start, end, total })
+}
+
+fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn read_bounded_exact(mut reader: impl Read, expected: u64, limit: u64) -> Result<Vec<u8>> {
+    if expected > limit {
+        return Err(StreamFetchError::PayloadTooLarge { limit }.into());
+    }
+    let cap = usize::try_from(expected).map_err(|_| StreamFetchError::PayloadTooLarge { limit })?;
+    let mut buf = Vec::with_capacity(cap);
+    reader
+        .by_ref()
+        .take(expected + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| StreamFetchError::Network(e.to_string()))?;
+    let got = buf.len() as u64;
+    if got > expected {
+        return Err(StreamFetchError::PayloadTooLarge { limit: expected }.into());
+    }
+    if got < expected {
+        return Err(StreamFetchError::TruncatedBody { expected, got }.into());
+    }
+    Ok(buf)
+}
 
 fn shared_blocking_client() -> Result<reqwest::blocking::Client> {
     static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
@@ -49,6 +244,20 @@ impl HttpRangeFetcher {
 
 impl RangeFetcher for HttpRangeFetcher {
     fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)> {
+        let requested_len = end_inclusive
+            .checked_sub(start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or(StreamFetchError::InvalidRange {
+                start,
+                end: end_inclusive,
+            })?;
+        if requested_len > MAX_RANGE_RESPONSE_BYTES {
+            return Err(StreamFetchError::PayloadTooLarge {
+                limit: MAX_RANGE_RESPONSE_BYTES,
+            }
+            .into());
+        }
+
         let range_header = format!("bytes={start}-{end_inclusive}");
         let ua = if self.user_agent.is_empty() {
             "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
@@ -61,50 +270,96 @@ impl RangeFetcher for HttpRangeFetcher {
             .header(RANGE, range_header)
             .header(USER_AGENT, ua)
             .send()
-            .context("HTTP range request failed")?;
+            .map_err(|e| {
+                StreamFetchError::Network(format!(
+                    "{} ({})",
+                    redact_url(&self.url),
+                    e.without_url()
+                ))
+            })?;
 
-        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && start > 0 {
-            return Ok((Vec::new(), None));
-        }
-        if !resp.status().is_success() {
-            return Err(anyhow!("HTTP range request returned {}", resp.status()));
-        }
-
-        let total_len = parse_total_length(
-            resp.headers()
+        let status = resp.status();
+        let status_code = status.as_u16();
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            let total = resp
+                .headers()
                 .get(CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok()),
-            resp.headers()
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cr| match parse_content_range(cr).ok()? {
+                    ParsedContentRange::Unsatisfiable { total } => total,
+                    ParsedContentRange::Span { total, .. } => total,
+                });
+            if start > 0 && total.is_some_and(|t| start >= t) {
+                return Ok((Vec::new(), total));
+            }
+            return Err(StreamFetchError::RangeNotSatisfiable { start, total }.into());
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(StreamFetchError::ExpiredOrForbidden {
+                status: status_code,
+            }
+            .into());
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
+            return Err(StreamFetchError::RateLimited { retry_after_secs }.into());
+        }
+        if status.is_server_error() {
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
+            return Err(StreamFetchError::ServerError {
+                status: status_code,
+                retry_after_secs,
+            }
+            .into());
+        }
+
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let cr_raw = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    StreamFetchError::MalformedContentRange("missing Content-Range".to_string())
+                })?;
+            let (cr_start, cr_end, total) = match parse_content_range(cr_raw)? {
+                ParsedContentRange::Span { start, end, total } => (start, end, total),
+                ParsedContentRange::Unsatisfiable { .. } => {
+                    return Err(StreamFetchError::MalformedContentRange(cr_raw.to_string()).into())
+                }
+            };
+            if cr_start != start || cr_end > end_inclusive {
+                return Err(StreamFetchError::MalformedContentRange(cr_raw.to_string()).into());
+            }
+            if cr_end < end_inclusive && total != Some(cr_end + 1) {
+                return Err(StreamFetchError::MalformedContentRange(cr_raw.to_string()).into());
+            }
+            let expected = cr_end - cr_start + 1;
+            let bytes = read_bounded_exact(resp, expected, MAX_RANGE_RESPONSE_BYTES)?;
+            return Ok((bytes, total));
+        }
+
+        if status == reqwest::StatusCode::OK {
+            if start != 0 {
+                return Err(StreamFetchError::UnexpectedStatus { status: 200 }.into());
+            }
+            let cl = resp
+                .headers()
                 .get(CONTENT_LENGTH)
-                .and_then(|v| v.to_str().ok()),
-            start,
-        );
-
-        let bytes = resp.bytes()?.to_vec();
-        Ok((bytes, total_len))
-    }
-}
-
-fn parse_total_length(
-    content_range: Option<&str>,
-    content_length: Option<&str>,
-    start: u64,
-) -> Option<u64> {
-    if let Some(cr) = content_range {
-        if let Some((_, total_str)) = cr.split_once('/') {
-            if let Ok(total) = total_str.trim().parse::<u64>() {
-                return Some(total);
-            }
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .ok_or(StreamFetchError::PayloadTooLarge {
+                    limit: requested_len.min(MAX_RANGE_RESPONSE_BYTES),
+                })?;
+            let max_allowed = requested_len.min(MAX_RANGE_RESPONSE_BYTES);
+            let bytes = read_bounded_exact(resp, cl, max_allowed)?;
+            return Ok((bytes, Some(cl)));
         }
-    }
-    if start == 0 {
-        if let Some(cl) = content_length {
-            if let Ok(len) = cl.trim().parse::<u64>() {
-                return Some(len);
-            }
+
+        Err(StreamFetchError::UnexpectedStatus {
+            status: status_code,
         }
+        .into())
     }
-    None
 }
 
 struct StreamBufferState {
@@ -139,6 +394,9 @@ impl BufferedHttpStream {
         known_len: Option<u64>,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(anyhow!("Stream cancelled before initial fetch"));
+        }
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
         let (mut first_chunk, detected_len) = fetcher.fetch_range(0, first_end)?;
         let total_len = detected_len.or(known_len);
@@ -199,6 +457,11 @@ impl BufferedHttpStream {
         let (lock, _) = &*self.shared;
         lock.lock().ok().map(|g| g.error.is_some()).unwrap_or(false)
     }
+
+    pub fn buffered_bytes(&self) -> usize {
+        let (lock, _) = &*self.shared;
+        lock.lock().map(|g| g.data.len()).unwrap_or(0)
+    }
 }
 
 fn prefetch_loop<F: RangeFetcher>(
@@ -222,6 +485,11 @@ fn prefetch_loop<F: RangeFetcher>(
                 if guard.finished {
                     return;
                 }
+                if guard.data.len() >= MAX_BUFFERED_STREAM_BYTES {
+                    guard.finished = true;
+                    cvar.notify_all();
+                    return;
+                }
                 if guard.data.len().saturating_sub(guard.read_pos) < MAX_PREFETCH_AHEAD {
                     break;
                 }
@@ -242,7 +510,14 @@ fn prefetch_loop<F: RangeFetcher>(
             }
         }
 
-        let mut end = offset + PREFETCH_CHUNK_SIZE as u64 - 1;
+        let remaining_budget = (MAX_BUFFERED_STREAM_BYTES as u64).saturating_sub(offset);
+        if remaining_budget == 0 {
+            let mut guard = lock.lock().unwrap();
+            guard.finished = true;
+            cvar.notify_all();
+            break;
+        }
+        let mut end = offset + (PREFETCH_CHUNK_SIZE as u64).min(remaining_budget) - 1;
         if let Some(t) = total_len {
             end = end.min(t - 1);
         }
@@ -264,12 +539,14 @@ fn prefetch_loop<F: RangeFetcher>(
                         "Prefetch range {offset}-{end} attempt {} failed: {msg}",
                         attempt + 1
                     );
-                    let is_forbidden = msg.contains("403");
+                    let is_forbidden = e.downcast_ref::<StreamFetchError>().is_some_and(|se| {
+                        matches!(se, StreamFetchError::ExpiredOrForbidden { .. })
+                    }) || msg.contains("403");
                     last_err = Some(msg);
                     if is_forbidden {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(300));
+                    sleep_cancellable(Duration::from_millis(300), &cancel);
                 }
             }
         }
@@ -415,17 +692,26 @@ pub struct PagedStreamReader<F: RangeFetcher> {
     total_len: u64,
     cache: HashMap<u64, Vec<u8>>,
     lru: Vec<u64>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl PagedStreamReader<HttpRangeFetcher> {
-    pub fn open_url(url: String, user_agent: String, known_len: Option<u64>) -> Result<Self> {
+    pub fn open_url(
+        url: String,
+        user_agent: String,
+        known_len: Option<u64>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let fetcher = HttpRangeFetcher::new(url, user_agent)?;
-        Self::new(fetcher, known_len)
+        Self::new(fetcher, known_len, cancel)
     }
 }
 
 impl<F: RangeFetcher> PagedStreamReader<F> {
-    pub fn new(fetcher: F, known_len: Option<u64>) -> Result<Self> {
+    pub fn new(fetcher: F, known_len: Option<u64>, cancel: Arc<AtomicBool>) -> Result<Self> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(anyhow!("Stream cancelled before initial fetch"));
+        }
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
         let (first_chunk, detected_len) = fetcher.fetch_range(0, first_end)?;
         let total_len = detected_len
@@ -441,6 +727,7 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
             total_len,
             cache,
             lru: vec![0],
+            cancel,
         })
     }
 
@@ -449,6 +736,12 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
     }
 
     fn get_chunk(&mut self, chunk_idx: u64) -> io::Result<&[u8]> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Stream cancelled",
+            ));
+        }
         if !self.cache.contains_key(&chunk_idx) {
             let start = chunk_idx * CHUNK_SIZE as u64;
             if start >= self.total_len {
@@ -458,6 +751,12 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
             let mut last_err = None;
             let mut data = None;
             for attempt in 0..3 {
+                if self.cancel.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Stream cancelled",
+                    ));
+                }
                 match self.fetcher.fetch_range(start, end) {
                     Ok((bytes, _)) => {
                         data = Some(bytes);
@@ -465,12 +764,14 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
                     }
                     Err(e) => {
                         let msg = e.to_string();
-                        let is_forbidden = msg.contains("403");
+                        let is_forbidden = e.downcast_ref::<StreamFetchError>().is_some_and(|se| {
+                            matches!(se, StreamFetchError::ExpiredOrForbidden { .. })
+                        }) || msg.contains("403");
                         last_err = Some(e);
                         if is_forbidden || attempt == 2 {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(150));
+                        sleep_cancellable(Duration::from_millis(150), &self.cancel);
                     }
                 }
             }
@@ -502,6 +803,12 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
 
 impl<F: RangeFetcher> Read for PagedStreamReader<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Stream cancelled",
+            ));
+        }
         if self.pos >= self.total_len || buf.is_empty() {
             return Ok(0);
         }
@@ -547,6 +854,19 @@ impl<F: RangeFetcher> MediaSource for PagedStreamReader<F> {
     }
 }
 
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) {
+    let mut remaining = duration;
+    let step = Duration::from_millis(25);
+    while !remaining.is_zero() {
+        if cancel.load(Ordering::Acquire) {
+            return;
+        }
+        let slice = remaining.min(step);
+        std::thread::sleep(slice);
+        remaining = remaining.saturating_sub(slice);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,7 +887,9 @@ mod tests {
     fn paged_reader_reads_and_seeks_across_chunks() {
         let total = CHUNK_SIZE * 2 + 123;
         let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-        let mut reader = PagedStreamReader::new(MemFetcher { data: data.clone() }, None).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader =
+            PagedStreamReader::new(MemFetcher { data: data.clone() }, None, cancel).unwrap();
 
         assert!(reader.is_seekable());
         assert_eq!(reader.byte_len(), Some(total as u64));
@@ -627,5 +949,155 @@ mod tests {
         let mut buf = [0u8; 64];
         stream.read_exact(&mut buf).unwrap();
         assert_eq!(&buf[..], &data[seek_offset..seek_offset + 64]);
+    }
+
+    #[test]
+    fn paged_reader_aborts_when_cancelled() {
+        let total = CHUNK_SIZE * 2;
+        let data: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut reader = PagedStreamReader::new(MemFetcher { data }, None, cancel.clone()).unwrap();
+
+        cancel.store(true, Ordering::Release);
+        reader.seek(SeekFrom::Start(CHUNK_SIZE as u64)).unwrap();
+        let mut buf = [0u8; 16];
+        let err = reader.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    fn spawn_single_http_response(response: Vec<u8>) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 2048];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(&response);
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}/audio.m4a?sig=secret_token_123")
+    }
+
+    #[test]
+    fn http_range_validates_206_normal_and_final_chunk() {
+        let url1 = spawn_single_http_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd"
+                .to_vec(),
+        );
+        let fetcher1 = HttpRangeFetcher::new(url1, String::new()).unwrap();
+        let (bytes, total) = fetcher1.fetch_range(0, 3).unwrap();
+        assert_eq!(bytes, b"abcd");
+        assert_eq!(total, Some(10));
+
+        // Final short chunk: end < end_inclusive is valid only when total == end + 1.
+        let url2 = spawn_single_http_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 8-9/10\r\nContent-Length: 2\r\nConnection: close\r\n\r\nij"
+                .to_vec(),
+        );
+        let fetcher2 = HttpRangeFetcher::new(url2, String::new()).unwrap();
+        let (bytes2, total2) = fetcher2.fetch_range(8, 15).unwrap();
+        assert_eq!(bytes2, b"ij");
+        assert_eq!(total2, Some(10));
+    }
+
+    #[test]
+    fn http_range_rejects_mismatched_content_range_and_truncated_body() {
+        let url_bad_offset = spawn_single_http_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 1-4/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbcde"
+                .to_vec(),
+        );
+        let f1 = HttpRangeFetcher::new(url_bad_offset, String::new()).unwrap();
+        let err1 = f1.fetch_range(0, 3).unwrap_err();
+        assert!(matches!(
+            err1.downcast_ref::<StreamFetchError>(),
+            Some(StreamFetchError::MalformedContentRange(_))
+        ));
+
+        let url_truncated = spawn_single_http_response(
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab"
+                .to_vec(),
+        );
+        let f2 = HttpRangeFetcher::new(url_truncated, String::new()).unwrap();
+        let err2 = f2.fetch_range(0, 3).unwrap_err();
+        assert!(
+            matches!(
+                err2.downcast_ref::<StreamFetchError>(),
+                Some(StreamFetchError::TruncatedBody { .. } | StreamFetchError::Network(_))
+            ),
+            "unexpected error: {err2:?}"
+        );
+    }
+
+    #[test]
+    fn http_range_rejects_oversized_206_and_unbounded_200() {
+        let url_200_non_zero = spawn_single_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        );
+        let f1 = HttpRangeFetcher::new(url_200_non_zero, String::new()).unwrap();
+        let err1 = f1.fetch_range(4, 7).unwrap_err();
+        assert!(matches!(
+            err1.downcast_ref::<StreamFetchError>(),
+            Some(StreamFetchError::UnexpectedStatus { status: 200 })
+        ));
+
+        let url_200_oversized = spawn_single_http_response(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabcd".to_vec(),
+        );
+        let f2 = HttpRangeFetcher::new(url_200_oversized, String::new()).unwrap();
+        let err2 = f2.fetch_range(0, 3).unwrap_err();
+        assert!(matches!(
+            err2.downcast_ref::<StreamFetchError>(),
+            Some(StreamFetchError::PayloadTooLarge { limit: 4 })
+        ));
+    }
+
+    #[test]
+    fn http_range_handles_416_eof_vs_invalid_and_redacts_urls() {
+        assert_eq!(
+            redact_url(
+                "https://user:pass@rr1---sn.googlevideo.com/videoplayback?expire=123&sig=abc"
+            ),
+            "https://rr1---sn.googlevideo.com/videoplayback?<redacted>"
+        );
+
+        let url_416_eof = spawn_single_http_response(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let f1 = HttpRangeFetcher::new(url_416_eof, String::new()).unwrap();
+        let (bytes, total) = f1.fetch_range(100, 199).unwrap();
+        assert!(bytes.is_empty());
+        assert_eq!(total, Some(100));
+
+        // 416 when start < total must error rather than masquerading as EOF.
+        let url_416_bad = spawn_single_http_response(
+            b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */200\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let f2 = HttpRangeFetcher::new(url_416_bad, String::new()).unwrap();
+        let err = f2.fetch_range(100, 199).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<StreamFetchError>(),
+            Some(StreamFetchError::RangeNotSatisfiable {
+                start: 100,
+                total: Some(200)
+            })
+        ));
+    }
+
+    #[test]
+    fn buffered_stream_respects_ram_budget_cap() {
+        let total = MAX_BUFFERED_STREAM_BYTES + CHUNK_SIZE * 2;
+        let data = vec![0x5Au8; total];
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut stream =
+            BufferedHttpStream::new(Arc::new(MemFetcher { data }), None, cancel).unwrap();
+
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out).unwrap();
+        assert!(stream.buffered_bytes() <= MAX_BUFFERED_STREAM_BYTES);
+        assert_eq!(out.len(), MAX_BUFFERED_STREAM_BYTES);
     }
 }

@@ -51,9 +51,11 @@ fn fixture(ctx: &egui::Context) -> YtmdApp {
             items: items.iter().rev().cloned().collect(),
         },
     ];
-    let mut queue = ytmd_core::PlayerQueue::default();
-    queue.items = super::discover::section_queue(&app.views.home_shelves[0]);
-    queue.selected_item_index = 2;
+    let mut queue = ytmd_core::PlayerQueue {
+        items: super::discover::section_queue(&app.views.home_shelves[0]),
+        selected_item_index: 2,
+        ..Default::default()
+    };
     for (i, item) in queue.items.iter_mut().enumerate() {
         item.selected = i == 2;
         item.duration = "3:12".into();
@@ -250,7 +252,7 @@ fn raster(
             continue;
         };
         let tex = &textures[&mesh.texture_id];
-        for tri in mesh.indices.chunks_exact(3) {
+        for tri in mesh.indices.as_chunks::<3>().0 {
             let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[tri[k] as usize]);
             let mut bounds = egui::Rect::from_two_pos(a.pos, b.pos);
             bounds.extend_with(c.pos);

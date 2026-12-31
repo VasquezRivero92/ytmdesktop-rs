@@ -280,7 +280,7 @@ impl Default for IntegrationsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ShortcutsConfig {
     pub play_pause: String,
@@ -293,23 +293,6 @@ pub struct ShortcutsConfig {
     pub volume_mute: String,
     pub toggle_shuffle: String,
     pub toggle_repeat: String,
-}
-
-impl Default for ShortcutsConfig {
-    fn default() -> Self {
-        Self {
-            play_pause: String::new(),
-            next: String::new(),
-            previous: String::new(),
-            thumbs_up: String::new(),
-            thumbs_down: String::new(),
-            volume_up: String::new(),
-            volume_down: String::new(),
-            volume_mute: String::new(),
-            toggle_shuffle: String::new(),
-            toggle_repeat: String::new(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,12 +408,18 @@ pub struct AppConfig {
     pub auth: AuthConfig,
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfigLoadOutcome {
+    pub config: AppConfig,
+    pub warning: Option<String>,
+    pub quarantined_path: Option<PathBuf>,
+}
+
 impl AppConfig {
     pub fn beats(&self) -> u8 {
-        match self.mix_beats {
-            Some(n @ (4 | 8 | 16)) => n,
-            _ => 8,
-        }
+        self.mix_beats
+            .filter(|n| matches!(*n, 4 | 8 | 16))
+            .unwrap_or(8)
     }
     pub fn mix_duration(beats: u8, bpm: f32) -> Option<f32> {
         (70.0..=180.0)
@@ -477,6 +466,59 @@ impl AppConfig {
         Self::load_from_path(&Self::default_config_path())
     }
 
+    pub fn load_with_recovery() -> ConfigLoadOutcome {
+        Self::load_from_path_with_recovery(&Self::default_config_path())
+    }
+
+    pub fn load_from_path_with_recovery(path: &Path) -> ConfigLoadOutcome {
+        if !path.exists() {
+            return ConfigLoadOutcome {
+                config: Self::default(),
+                warning: None,
+                quarantined_path: None,
+            };
+        }
+
+        match Self::load_from_path(path) {
+            Ok(config) => ConfigLoadOutcome {
+                config,
+                warning: None,
+                quarantined_path: None,
+            },
+            Err(load_err) => {
+                let quarantined_path = quarantine_corrupt_config(path);
+                let backup_path = path.with_extension("bak.json");
+                if backup_path.exists() {
+                    if let Ok(backup_cfg) = Self::load_from_path(&backup_path) {
+                        let q_desc = quarantined_path
+                            .as_ref()
+                            .map(|p| format!(" (respaldo en cuarentena: {})", p.display()))
+                            .unwrap_or_default();
+                        return ConfigLoadOutcome {
+                            config: backup_cfg,
+                            warning: Some(format!(
+                                "Configuración dañada ({load_err}); se restauró el último respaldo válido{q_desc}."
+                            )),
+                            quarantined_path,
+                        };
+                    }
+                }
+
+                let q_desc = quarantined_path
+                    .as_ref()
+                    .map(|p| format!(" Archivo original movido a {}.", p.display()))
+                    .unwrap_or_default();
+                ConfigLoadOutcome {
+                    config: Self::default(),
+                    warning: Some(format!(
+                        "No se pudo cargar la configuración ({load_err}); se aplicaron valores seguros.{q_desc}"
+                    )),
+                    quarantined_path,
+                }
+            }
+        }
+    }
+
     pub fn save(&self) -> Result<()> {
         self.save_to_path(&Self::default_config_path())
     }
@@ -497,6 +539,10 @@ impl AppConfig {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create config dir {}", parent.display()))?;
         }
+        if path.exists() {
+            let backup_path = path.with_extension("bak.json");
+            let _ = std::fs::copy(path, &backup_path);
+        }
         let serialized = serde_json::to_string_pretty(self)?;
         let parent = path
             .parent()
@@ -511,6 +557,25 @@ impl AppConfig {
     }
 }
 
+fn quarantine_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let quarantined = path.with_file_name(format!("{stem}.corrupt.{ts}.json"));
+    if std::fs::rename(path, &quarantined).is_ok() {
+        return Some(quarantined);
+    }
+    if std::fs::copy(path, &quarantined).is_ok() {
+        return Some(quarantined);
+    }
+    None
+}
+
 #[test]
 fn adaptive_mix_limits() {
     let cfg: AppConfig = serde_json::from_str("{}").unwrap();
@@ -519,4 +584,62 @@ fn adaptive_mix_limits() {
     assert_eq!(AppConfig::mix_duration(8, 120.), Some(4.));
     assert_eq!(AppConfig::mix_duration(16, 70.), Some(12.));
     assert_eq!(AppConfig::mix_duration(8, f32::NAN), None);
+}
+
+#[test]
+fn invalid_mix_beats_falls_back_to_8() {
+    let mut cfg: AppConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(cfg.beats(), 8);
+
+    for valid in [4, 8, 16] {
+        cfg.mix_beats = Some(valid);
+        assert_eq!(cfg.beats(), valid);
+    }
+
+    for invalid in [0, 1, 2, 12, 255] {
+        cfg.mix_beats = Some(invalid);
+        assert_eq!(cfg.beats(), 8);
+    }
+}
+
+#[test]
+fn corrupt_config_is_quarantined_and_falls_back_safely() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+    std::fs::write(&cfg_path, "{ invalid json truncated...").unwrap();
+
+    let outcome = AppConfig::load_from_path_with_recovery(&cfg_path);
+    assert!(outcome.warning.is_some());
+    let q_path = outcome.quarantined_path.expect("expected quarantined copy");
+    assert!(q_path.exists());
+    assert_eq!(
+        std::fs::read_to_string(&q_path).unwrap(),
+        "{ invalid json truncated..."
+    );
+    assert_eq!(
+        outcome.config.state.volume,
+        AppConfig::default().state.volume
+    );
+}
+
+#[test]
+fn corrupt_config_recovers_from_backup_when_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+
+    let mut first = AppConfig::default();
+    first.state.volume = 42;
+    first.save_to_path(&cfg_path).unwrap();
+
+    let mut second = first.clone();
+    second.state.volume = 77;
+    second.save_to_path(&cfg_path).unwrap();
+
+    // Corrupt primary config.json; backup should still contain volume = 42.
+    std::fs::write(&cfg_path, "{bad").unwrap();
+
+    let outcome = AppConfig::load_from_path_with_recovery(&cfg_path);
+    assert!(outcome.warning.is_some());
+    assert!(outcome.quarantined_path.is_some());
+    assert_eq!(outcome.config.state.volume, 42);
 }

@@ -12,6 +12,8 @@ use ytmd_innertube::downloads::{export_playlist_m3u, DownloadManager};
 use ytmd_innertube::{lyrics_client, sponsorblock, InnerTubeClient};
 use ytmd_integrations::IntegrationManager;
 
+type VideoStreamCache = Arc<RwLock<Option<(String, String, String)>>>;
+
 pub async fn run_controller(
     mut cmd_rx: mpsc::UnboundedReceiver<PlayerCommand>,
     cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
@@ -23,11 +25,39 @@ pub async fn run_controller(
 ) {
     integrations.sync_with_config().await;
 
+    {
+        let cfg_hook = config.clone();
+        let store_hook = store.clone();
+        innertube
+            .set_token_refresh_hook(Arc::new(move |tokens| {
+                let cfg_hook = cfg_hook.clone();
+                let store_hook = store_hook.clone();
+                tokio::spawn(async move {
+                    let mut cfg = cfg_hook.write().await;
+                    if !cfg.auth.has_oauth() {
+                        return;
+                    }
+                    cfg.auth.oauth_access_token = Some(tokens.access_token);
+                    if let Some(rt) = tokens.refresh_token.filter(|s| !s.trim().is_empty()) {
+                        cfg.auth.oauth_refresh_token = Some(rt);
+                    }
+                    cfg.auth.oauth_expires_at = Some(tokens.expires_at);
+                    if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&cfg) {
+                        store_hook.emit(PlayerEvent::Error(format!(
+                            "Error al guardar tokens OAuth renovados: {e}"
+                        )));
+                    }
+                });
+            }))
+            .await;
+    }
+
+    let config_saver = crate::config_saver::ConfigSaver::spawn_default(store.clone());
+
     let mut ticker = tokio::time::interval(Duration::from_millis(250));
     let mut last_finished_handled = false;
     let mut last_reported_pos: f64 = -1.0;
-    let last_video_stream: Arc<RwLock<Option<(String, String, String)>>> =
-        Arc::new(RwLock::new(None));
+    let last_video_stream: VideoStreamCache = Arc::new(RwLock::new(None));
     let active_sponsor_segments: Arc<RwLock<Vec<SponsorSegment>>> =
         Arc::new(RwLock::new(Vec::new()));
     let mut ab_repeat = AbRepeat::default();
@@ -47,11 +77,12 @@ pub async fn run_controller(
     let mut deferred_seek = None;
     let mut pause_on_load = false;
     let start_track = |id: String, playlist_id, replace| {
-        let (store, innertube, audio, config, last, segments) = (
+        let (store, innertube, audio, config, config_saver, last, segments) = (
             &store,
             &innertube,
             &audio,
             &config,
+            &config_saver,
             &last_video_stream,
             &active_sponsor_segments,
         );
@@ -64,6 +95,7 @@ pub async fn run_controller(
                 innertube,
                 audio,
                 config,
+                config_saver,
                 last,
                 segments,
             )
@@ -99,8 +131,26 @@ pub async fn run_controller(
                     }
                     PlayerCommand::Play if pending.is_some() => pause_on_load = false,
                     PlayerCommand::Play => {
-                        audio.play();
-                        store.set_track_state(VideoState::Playing).await;
+                        let audio_st = audio.status();
+                        let st = store.get_state().await;
+                        if (audio_st.is_finished || !audio_st.has_track)
+                            && st.video_details.is_some()
+                        {
+                            if let Some(video) = st.video_details {
+                                last_finished_handled = false;
+                                last_reported_pos = -1.0;
+                                ab_repeat = AbRepeat::default();
+                                last_sponsor_skip_end = -1.0;
+                                adaptive_fade = None;
+                                pending = Some(start_track(video.id, st.playlist_id, false));
+                                deferred_seek = None;
+                                pause_on_load = false;
+                                last_saved_pos_secs = 0.0;
+                            }
+                        } else {
+                            audio.play();
+                            store.set_track_state(VideoState::Playing).await;
+                        }
                     }
                     PlayerCommand::Pause => {
                         audio.pause();
@@ -120,9 +170,22 @@ pub async fn run_controller(
                         if st.track_state == VideoState::Playing {
                             audio.pause();
                             store.set_track_state(VideoState::Paused).await;
-                        } else if st.video_details.is_some() {
-                            audio.play();
-                            store.set_track_state(VideoState::Playing).await;
+                        } else if let Some(video) = st.video_details {
+                            let audio_st = audio.status();
+                            if audio_st.is_finished || !audio_st.has_track {
+                                last_finished_handled = false;
+                                last_reported_pos = -1.0;
+                                ab_repeat = AbRepeat::default();
+                                last_sponsor_skip_end = -1.0;
+                                adaptive_fade = None;
+                                pending = Some(start_track(video.id, st.playlist_id, false));
+                                deferred_seek = None;
+                                pause_on_load = false;
+                                last_saved_pos_secs = 0.0;
+                            } else {
+                                audio.play();
+                                store.set_track_state(VideoState::Playing).await;
+                            }
                         } else if let Some(q) = st.queue {
                             if let Some(first) = q.items.first() {
                                 let _ = cmd_tx.send(PlayerCommand::PlayVideo {
@@ -139,6 +202,23 @@ pub async fn run_controller(
                         store.set_track_state(VideoState::Unknown).await;
                     }
                     PlayerCommand::SeekTo(secs) => {
+                        let audio_st = audio.status();
+                        if audio_st.is_finished || !audio_st.has_track {
+                            let st = store.get_state().await;
+                            if let Some(video) = st.video_details {
+                                last_finished_handled = false;
+                                last_reported_pos = secs;
+                                ab_repeat = AbRepeat::default();
+                                last_sponsor_skip_end = -1.0;
+                                adaptive_fade = None;
+                                pending = Some(start_track(video.id, st.playlist_id, false));
+                                deferred_seek = Some(secs);
+                                pause_on_load = false;
+                                last_saved_pos_secs = secs;
+                                store.set_progress(secs).await;
+                                continue;
+                            }
+                        }
                         audio.seek(secs);
                         last_reported_pos = secs;
                         store.set_progress(secs).await;
@@ -213,6 +293,18 @@ pub async fn run_controller(
                             let _=cmd_tx.send(PlayerCommand::PlayQueueIndex(0));
                         }
                     }
+                    PlayerCommand::PlayTrackList {
+                        items,
+                        start_index,
+                        playlist_id,
+                    } => {
+                        if !items.is_empty() {
+                            let idx = start_index.min(items.len() - 1);
+                            store.update(|s| s.playlist_id = playlist_id).await;
+                            store.set_queue_items(items, idx).await;
+                            let _ = cmd_tx.send(PlayerCommand::PlayQueueIndex(idx));
+                        }
+                    }
                     PlayerCommand::PlayQueueIndex(idx) => {
                         if let Some(item) = store.select_queue_index(idx).await {
                             let playlist_id = store.get_state().await.playlist_id;
@@ -233,10 +325,26 @@ pub async fn run_controller(
                         }
                     }
                     PlayerCommand::Previous => {
-                        let pos = audio.status().position_secs;
+                        let audio_st = audio.status();
+                        let pos = audio_st.position_secs;
                         if pos > 5.0 {
-                            audio.seek(0.0);
-                            store.set_progress(0.0).await;
+                            if audio_st.is_finished || !audio_st.has_track {
+                                let st = store.get_state().await;
+                                if let Some(video) = st.video_details {
+                                    last_finished_handled = false;
+                                    last_reported_pos = -1.0;
+                                    ab_repeat = AbRepeat::default();
+                                    last_sponsor_skip_end = -1.0;
+                                    adaptive_fade = None;
+                                    pending = Some(start_track(video.id, st.playlist_id, false));
+                                    deferred_seek = None;
+                                    pause_on_load = false;
+                                    last_saved_pos_secs = 0.0;
+                                }
+                            } else {
+                                audio.seek(0.0);
+                                store.set_progress(0.0).await;
+                            }
                         } else if let Some(prev_idx) = store.prev_index().await {
                             let _ = cmd_tx.send(PlayerCommand::PlayQueueIndex(prev_idx));
                         }
@@ -275,73 +383,66 @@ pub async fn run_controller(
                         store.move_in_queue(from_index, to_index).await;
                     }
                     PlayerCommand::ToggleLike => {
-                        let st = store.get_state().await;
-                        if let Some(video) = st.video_details {
-                            let prev = video.like_status;
-                            let next = if prev == LikeStatus::Like {
-                                LikeStatus::Indifferent
-                            } else {
-                                LikeStatus::Like
-                            };
-                            store.set_like_status(next).await;
+                        if let Some(token) = store.begin_toggle_like(LikeStatus::Like).await {
                             let signed_in = config.read().await.auth.is_signed_in();
                             if signed_in {
                                 let it = innertube.clone();
                                 let st_store = store.clone();
-                                let vid = video.id.clone();
                                 tokio::spawn(async move {
-                                    if let Err(e) = it.rate_video(&vid, next).await {
-                                        warn!(video_id = %vid, error = %e, "Failed to rate video");
-                                        st_store.set_like_status(prev).await;
-                                        st_store.emit(PlayerEvent::Error(format!(
-                                            "No se pudo guardar la valoración: {e}"
-                                        )));
+                                    if let Err(e) =
+                                        it.rate_video(&token.video_id, token.optimistic).await
+                                    {
+                                        warn!(video_id = %token.video_id, error = %e, "Failed to rate video");
+                                        if st_store.rollback_like_mutation(&token).await {
+                                            st_store.emit(PlayerEvent::Error(format!(
+                                                "No se pudo guardar la valoración: {e}"
+                                            )));
+                                        }
                                     }
                                 });
                             }
                         }
                     }
                     PlayerCommand::ToggleDislike => {
-                        let st = store.get_state().await;
-                        if let Some(video) = st.video_details {
-                            let prev = video.like_status;
-                            let next = if prev == LikeStatus::Dislike {
-                                LikeStatus::Indifferent
-                            } else {
-                                LikeStatus::Dislike
-                            };
-                            store.set_like_status(next).await;
-                            let it = innertube.clone();
-                            let st_store = store.clone();
-                            let vid = video.id.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = it.rate_video(&vid, next).await {
-                                    warn!(video_id = %vid, error = %e, "Failed to rate video");
-                                    st_store.set_like_status(prev).await;
-                                    st_store.emit(PlayerEvent::Error(format!(
-                                        "No se pudo guardar la valoración: {e}"
-                                    )));
-                                }
-                            });
+                        if let Some(token) = store.begin_toggle_like(LikeStatus::Dislike).await {
+                            let signed_in = config.read().await.auth.is_signed_in();
+                            if signed_in {
+                                let it = innertube.clone();
+                                let st_store = store.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) =
+                                        it.rate_video(&token.video_id, token.optimistic).await
+                                    {
+                                        warn!(video_id = %token.video_id, error = %e, "Failed to rate video");
+                                        if st_store.rollback_like_mutation(&token).await {
+                                            st_store.emit(PlayerEvent::Error(format!(
+                                                "No se pudo guardar la valoración: {e}"
+                                            )));
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                     PlayerCommand::SetLikeStatus(status) => {
-                        let st = store.get_state().await;
-                        if let Some(video) = st.video_details {
-                            let prev = video.like_status;
-                            store.set_like_status(status).await;
-                            let it = innertube.clone();
-                            let st_store = store.clone();
-                            let vid = video.id.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = it.rate_video(&vid, status).await {
-                                    warn!(video_id = %vid, error = %e, "Failed to rate video");
-                                    st_store.set_like_status(prev).await;
-                                    st_store.emit(PlayerEvent::Error(format!(
-                                        "No se pudo guardar la valoración: {e}"
-                                    )));
-                                }
-                            });
+                        if let Some(token) = store.begin_like_mutation(status).await {
+                            let signed_in = config.read().await.auth.is_signed_in();
+                            if signed_in {
+                                let it = innertube.clone();
+                                let st_store = store.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) =
+                                        it.rate_video(&token.video_id, token.optimistic).await
+                                    {
+                                        warn!(video_id = %token.video_id, error = %e, "Failed to rate video");
+                                        if st_store.rollback_like_mutation(&token).await {
+                                            st_store.emit(PlayerEvent::Error(format!(
+                                                "No se pudo guardar la valoración: {e}"
+                                            )));
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                     PlayerCommand::Search {
@@ -663,9 +764,8 @@ pub async fn run_controller(
             _ = ticker.tick() => {
                 if dirty_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(400)) {
                     dirty_since = None;
-                    if let Err(e) = config.read().await.save() {
-                        store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
-                    }
+                    let snapshot = config.read().await.clone();
+                    config_saver.schedule_save(snapshot);
                 }
                 let audio_st = audio.status();
                 let (playback, volume, smart_mix, beats) = {
@@ -712,7 +812,9 @@ pub async fn run_controller(
                     continue;
                 }
                 if let Some(err) = audio_st.last_error {
-                    let is_expired_stream = err.contains("403")
+                    let is_expired_stream = audio_st.last_error_kind
+                        == Some(ytmd_audio::AudioErrorKind::StreamExpired)
+                        || err.contains("403")
                         || err.contains("Stream read error")
                         || err.contains("HTTP range request");
                     let is_buffering = store.track_state().await == VideoState::Buffering;
@@ -745,12 +847,21 @@ pub async fn run_controller(
                         last_reported_pos = audio_st.position_secs;
                         store.set_progress(audio_st.position_secs).await;
                     }
-                    if audio_st.is_playing && (audio_st.position_secs - last_saved_pos_secs).abs() >= 15.0 {
+                    if audio_st.is_playing
+                        && (audio_st.position_secs - last_saved_pos_secs).abs() >= 15.0
+                    {
                         last_saved_pos_secs = audio_st.position_secs;
-                        let mut cfg = config.write().await;
-                        cfg.state.last_position_secs = audio_st.position_secs;
-                        if let Err(e) = cfg.save() {
-                            store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
+                        let snapshot = {
+                            let mut cfg = config.write().await;
+                            if cfg.private_listening {
+                                None
+                            } else {
+                                cfg.state.last_position_secs = audio_st.position_secs;
+                                Some(cfg.clone())
+                            }
+                        };
+                        if let Some(snap) = snapshot {
+                            config_saver.schedule_save(snap);
                         }
                     }
 
@@ -887,7 +998,7 @@ async fn start_oauth_web_login(
         innertube.http_client(),
         client_id,
         client_secret,
-        |url| crate::ui::open_url_in_browser(url),
+        crate::ui::open_url_in_browser,
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -963,7 +1074,8 @@ async fn play_video_internal(
     innertube: &InnerTubeClient,
     audio: &AudioEngine,
     config: &Arc<RwLock<AppConfig>>,
-    last_video_stream: &Arc<RwLock<Option<(String, String, String)>>>,
+    config_saver: &crate::config_saver::ConfigSaver,
+    last_video_stream: &VideoStreamCache,
     active_sponsor_segments: &Arc<RwLock<Vec<SponsorSegment>>>,
 ) -> bool {
     info!(video_id, "Resolving audio stream and metadata");
@@ -1152,18 +1264,28 @@ async fn play_video_internal(
         should_fetch_queue = true;
     }
 
-    let (cfg_volume, cfg_muted, ratio_volume) = {
+    let (cfg_volume, cfg_muted, ratio_volume, snapshot_to_save) = {
         let mut cfg = config.write().await;
-        if cfg.state.last_video_id.as_deref() != Some(video_id) {
-            cfg.state.last_position_secs = 0.0;
-        }
-        cfg.state.last_video_id = Some(video_id.to_string());
-        cfg.state.last_playlist_id = playlist_id.clone();
-        if let Err(e) = cfg.save() {
-            store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
-        }
-        (cfg.state.volume, cfg.state.muted, cfg.playback.ratio_volume)
+        let snap = if cfg.private_listening {
+            None
+        } else {
+            if cfg.state.last_video_id.as_deref() != Some(video_id) {
+                cfg.state.last_position_secs = 0.0;
+            }
+            cfg.state.last_video_id = Some(video_id.to_string());
+            cfg.state.last_playlist_id = playlist_id.clone();
+            Some(cfg.clone())
+        };
+        (
+            cfg.state.volume,
+            cfg.state.muted,
+            cfg.playback.ratio_volume,
+            snap,
+        )
     };
+    if let Some(snap) = snapshot_to_save {
+        config_saver.schedule_save(snap);
+    }
     let amplitude = volume_to_amplitude(cfg_volume, ratio_volume);
     if let Some(local_path) = offline_path {
         info!(video_id, path = %local_path.display(), "Playing track from offline downloads");

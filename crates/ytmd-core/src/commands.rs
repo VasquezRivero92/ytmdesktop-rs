@@ -39,6 +39,11 @@ pub enum PlayerCommand {
     },
     PlayQueueIndex(usize),
     PlaySelection(Vec<PlayerQueueItem>),
+    PlayTrackList {
+        items: Vec<PlayerQueueItem>,
+        start_index: usize,
+        playlist_id: Option<String>,
+    },
     QueueAdd {
         video_id: Option<String>,
         playlist_id: Option<String>,

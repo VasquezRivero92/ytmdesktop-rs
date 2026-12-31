@@ -125,6 +125,7 @@ impl Default for ViewsState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_thumb_with_play_overlay(
     ui: &mut Ui,
     images: &mut ImageCache,
@@ -223,6 +224,7 @@ fn render_play_or_pause_button(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_history(
     ui: &mut Ui,
     local_history: &[PlayerQueueItem],
@@ -364,8 +366,8 @@ pub fn render_liked_songs(
                 .strong(),
         );
         ui.add_space(10.0);
-        if let Some(first) = merged.first() {
-            if ui
+        if !merged.is_empty()
+            && ui
                 .add(
                     egui::Button::new(
                         RichText::new("▶  Reproducir todo")
@@ -378,16 +380,16 @@ pub fn render_liked_songs(
                     .min_size(Vec2::new(0.0, 30.0)),
                 )
                 .clicked()
-            {
-                let _ = cmd_tx.send(PlayerCommand::PlayVideo {
-                    video_id: first.video_id.clone(),
-                    playlist_id: if has_cookie {
-                        Some("VLLM".to_string())
-                    } else {
-                        None
-                    },
-                });
-            }
+        {
+            let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+                items: merged.clone(),
+                start_index: 0,
+                playlist_id: if has_cookie {
+                    Some("LM".to_string())
+                } else {
+                    None
+                },
+            });
         }
         if has_cookie && stream_chip(ui, "Sincronizar", false, palette).clicked() {
             *on_refresh = true;
@@ -491,7 +493,7 @@ pub fn render_liked_songs(
         ui,
         &filtered,
         if has_cookie {
-            Some("VLLM".to_string())
+            Some("LM".to_string())
         } else {
             None
         },
@@ -645,7 +647,7 @@ pub fn render_library(
             render_track_list(
                 ui,
                 &views.library_data.liked_songs,
-                Some("VLLM".to_string()),
+                Some("LM".to_string()),
                 state,
                 palette,
                 images,
@@ -726,8 +728,9 @@ fn render_track_list(
                             if is_current {
                                 let _ = cmd_tx.send(PlayerCommand::PlayPause);
                             } else {
-                                let _ = cmd_tx.send(PlayerCommand::PlayVideo {
-                                    video_id: track.video_id.clone(),
+                                let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+                                    items: tracks.to_vec(),
+                                    start_index: idx,
                                     playlist_id: playlist_id.clone(),
                                 });
                             }
@@ -754,14 +757,45 @@ fn render_track_list(
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            render_play_or_pause_button(
+                            if is_current {
+                                let resp = if state.track_state == VideoState::Playing {
+                                    icons::icon_button(
+                                        ui,
+                                        32.0,
+                                        palette.accent,
+                                        palette.text_primary,
+                                        "Pausar",
+                                        icons::draw_pause,
+                                    )
+                                } else {
+                                    icons::icon_button(
+                                        ui,
+                                        32.0,
+                                        palette.accent,
+                                        palette.text_primary,
+                                        "Reanudar",
+                                        icons::draw_play,
+                                    )
+                                };
+                                if resp.clicked() {
+                                    let _ = cmd_tx.send(PlayerCommand::PlayPause);
+                                }
+                            } else if icons::icon_button(
                                 ui,
-                                &track.video_id,
-                                playlist_id.clone(),
-                                state,
-                                palette,
-                                cmd_tx,
-                            );
+                                32.0,
+                                palette.text_secondary,
+                                palette.text_primary,
+                                "Reproducir",
+                                icons::draw_play,
+                            )
+                            .clicked()
+                            {
+                                let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+                                    items: tracks.to_vec(),
+                                    start_index: idx,
+                                    playlist_id: playlist_id.clone(),
+                                });
+                            }
                             if track.duration_seconds > 0 {
                                 ui.add_space(8.0);
                                 ui.label(
@@ -1000,8 +1034,8 @@ pub fn render_browse(
                     .size(13.0),
             );
             ui.add_space(10.0);
-            if let Some(first) = detail.tracks.first() {
-                if ui
+            if !detail.tracks.is_empty()
+                && ui
                     .add(
                         egui::Button::new(
                             RichText::new("▶  Reproducir todo")
@@ -1014,12 +1048,12 @@ pub fn render_browse(
                         .min_size(Vec2::new(0.0, 34.0)),
                     )
                     .clicked()
-                {
-                    let _ = cmd_tx.send(PlayerCommand::PlayVideo {
-                        video_id: first.video_id.clone(),
-                        playlist_id: detail.playlist_id.clone(),
-                    });
-                }
+            {
+                let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+                    items: detail.tracks.clone(),
+                    start_index: 0,
+                    playlist_id: detail.playlist_id.clone(),
+                });
             }
         });
     });

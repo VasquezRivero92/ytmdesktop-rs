@@ -3,6 +3,7 @@ use crate::models::{
     LikeStatus, PlayerQueueItem, PlayerState, RepeatMode, VideoDetails, VideoState,
 };
 use rand::seq::SliceRandom;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -19,10 +20,21 @@ pub fn volume_to_amplitude(volume_0_100: u8, ratio_volume: bool) -> f32 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LikeMutationToken {
+    pub video_id: String,
+    pub generation: u64,
+    pub revision: u64,
+    pub previous: LikeStatus,
+    pub optimistic: LikeStatus,
+}
+
 #[derive(Clone)]
 pub struct PlayerStateStore {
     state: Arc<RwLock<PlayerState>>,
     tx: broadcast::Sender<PlayerEvent>,
+    playback_generation: Arc<AtomicU64>,
+    like_revision: Arc<AtomicU64>,
 }
 
 impl PlayerStateStore {
@@ -36,7 +48,13 @@ impl PlayerStateStore {
         Self {
             state: Arc::new(RwLock::new(state)),
             tx,
+            playback_generation: Arc::new(AtomicU64::new(0)),
+            like_revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn playback_generation(&self) -> u64 {
+        self.playback_generation.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PlayerEvent> {
@@ -79,21 +97,38 @@ impl PlayerStateStore {
         snapshot
     }
 
+    pub async fn try_update<F>(&self, f: F) -> Option<PlayerState>
+    where
+        F: FnOnce(&mut PlayerState) -> bool,
+    {
+        let snapshot = {
+            let mut guard = self.state.write().await;
+            if !f(&mut guard) {
+                return None;
+            }
+            guard.clone()
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot.clone()));
+        Some(snapshot)
+    }
+
     pub async fn set_track(
         &self,
         details: VideoDetails,
         playlist_id: Option<String>,
     ) -> PlayerState {
         let details_clone = details.clone();
-        let snapshot = self
-            .update(|s| {
-                s.video_details = Some(details);
-                s.playlist_id = playlist_id;
-                s.video_progress = 0.0;
-                s.has_full_metadata = true;
-                s.track_state = VideoState::Buffering;
-            })
-            .await;
+        let snapshot = {
+            let mut guard = self.state.write().await;
+            self.playback_generation.fetch_add(1, Ordering::AcqRel);
+            guard.video_details = Some(details);
+            guard.playlist_id = playlist_id;
+            guard.video_progress = 0.0;
+            guard.has_full_metadata = true;
+            guard.track_state = VideoState::Buffering;
+            guard.clone()
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot.clone()));
         let _ = self.tx.send(PlayerEvent::NewPlayback(details_clone));
         snapshot
     }
@@ -146,6 +181,77 @@ impl PlayerStateStore {
             }
         })
         .await
+    }
+
+    pub async fn begin_like_mutation(&self, next: LikeStatus) -> Option<LikeMutationToken> {
+        let (token, snapshot) = {
+            let mut guard = self.state.write().await;
+            let details = guard.video_details.as_mut()?;
+            let previous = details.like_status;
+            let video_id = details.id.clone();
+            details.like_status = next;
+            let generation = self.playback_generation.load(Ordering::Acquire);
+            let revision = self.like_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            let token = LikeMutationToken {
+                video_id,
+                generation,
+                revision,
+                previous,
+                optimistic: next,
+            };
+            (token, guard.clone())
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
+        Some(token)
+    }
+
+    pub async fn begin_toggle_like(&self, target: LikeStatus) -> Option<LikeMutationToken> {
+        let (token, snapshot) = {
+            let mut guard = self.state.write().await;
+            let details = guard.video_details.as_mut()?;
+            let previous = details.like_status;
+            let next = if previous == target {
+                LikeStatus::Indifferent
+            } else {
+                target
+            };
+            let video_id = details.id.clone();
+            details.like_status = next;
+            let generation = self.playback_generation.load(Ordering::Acquire);
+            let revision = self.like_revision.fetch_add(1, Ordering::AcqRel) + 1;
+            let token = LikeMutationToken {
+                video_id,
+                generation,
+                revision,
+                previous,
+                optimistic: next,
+            };
+            (token, guard.clone())
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
+        Some(token)
+    }
+
+    pub async fn rollback_like_mutation(&self, token: &LikeMutationToken) -> bool {
+        let snapshot = {
+            let mut guard = self.state.write().await;
+            if self.playback_generation.load(Ordering::Acquire) != token.generation {
+                return false;
+            }
+            if self.like_revision.load(Ordering::Acquire) != token.revision {
+                return false;
+            }
+            let Some(details) = guard.video_details.as_mut() else {
+                return false;
+            };
+            if details.id != token.video_id || details.like_status != token.optimistic {
+                return false;
+            }
+            details.like_status = token.previous;
+            guard.clone()
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
+        true
     }
 
     pub async fn set_queue_items(
@@ -525,5 +631,100 @@ mod tests {
             }
         }
         assert_eq!(emitted, vec![0.25, 0.50, 0.75, 1.00]);
+    }
+
+    fn make_video(id: &str, like_status: LikeStatus) -> VideoDetails {
+        VideoDetails {
+            album: None,
+            album_id: None,
+            author: "Artist".into(),
+            channel_id: "UC1".into(),
+            duration_seconds: 180,
+            thumbnails: vec![],
+            title: format!("Track {id}"),
+            id: id.into(),
+            like_status,
+            video_type: VideoType::MusicAudio,
+            is_live: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn like_rollback_ignores_track_change_a_to_b() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_track(make_video("A", LikeStatus::Indifferent), None)
+            .await;
+        let token_a = store.begin_toggle_like(LikeStatus::Like).await.unwrap();
+
+        // Switch to track B before A's network call fails
+        store
+            .set_track(make_video("B", LikeStatus::Like), None)
+            .await;
+        assert!(!store.rollback_like_mutation(&token_a).await);
+        assert_eq!(
+            store.get_state().await.video_details.unwrap().like_status,
+            LikeStatus::Like
+        );
+    }
+
+    #[tokio::test]
+    async fn like_rollback_ignores_replayed_same_track_a_b_a() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_track(make_video("A", LikeStatus::Indifferent), None)
+            .await;
+        let token_a1 = store.begin_toggle_like(LikeStatus::Like).await.unwrap();
+
+        // A -> B -> A: new instance of A has a higher playback_generation
+        store
+            .set_track(make_video("B", LikeStatus::Indifferent), None)
+            .await;
+        store
+            .set_track(make_video("A", LikeStatus::Like), None)
+            .await;
+
+        assert!(!store.rollback_like_mutation(&token_a1).await);
+        assert_eq!(
+            store.get_state().await.video_details.unwrap().like_status,
+            LikeStatus::Like
+        );
+    }
+
+    #[tokio::test]
+    async fn like_rollback_ignores_superseded_rapid_likes() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_track(make_video("A", LikeStatus::Indifferent), None)
+            .await;
+        let token1 = store.begin_toggle_like(LikeStatus::Like).await.unwrap();
+        let token2 = store.begin_toggle_like(LikeStatus::Like).await.unwrap();
+        assert_eq!(token2.optimistic, LikeStatus::Indifferent);
+
+        // First request fails after second request already toggled back
+        assert!(!store.rollback_like_mutation(&token1).await);
+        assert_eq!(
+            store.get_state().await.video_details.unwrap().like_status,
+            LikeStatus::Indifferent
+        );
+    }
+
+    #[tokio::test]
+    async fn like_rollback_restores_matching_generation_and_revision() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_track(make_video("A", LikeStatus::Indifferent), None)
+            .await;
+        let token = store.begin_toggle_like(LikeStatus::Like).await.unwrap();
+        assert_eq!(
+            store.get_state().await.video_details.unwrap().like_status,
+            LikeStatus::Like
+        );
+
+        assert!(store.rollback_like_mutation(&token).await);
+        assert_eq!(
+            store.get_state().await.video_details.unwrap().like_status,
+            LikeStatus::Indifferent
+        );
     }
 }

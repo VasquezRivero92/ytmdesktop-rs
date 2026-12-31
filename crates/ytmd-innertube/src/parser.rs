@@ -176,7 +176,7 @@ pub fn parse_search_results(root: &Value) -> Vec<SearchResultItem> {
 
         let duration_seconds = subtitle
             .split('•')
-            .last()
+            .next_back()
             .map(parse_duration_secs)
             .filter(|&d| d > 0);
 
@@ -880,8 +880,8 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
         .get("adaptiveFormats")
         .and_then(|f| f.as_array())
     {
-        // Prefer MP4/AVC <=720p first for fast decoding, then other MP4/WebM <=1080p
-        // so videos that only expose 1080p or VP9/AV1 still play smoothly in FFmpeg.
+        // Prefer MP4/AVC <=720p closest to 480p (matching the 854x480 stage) for fast
+        // startup and low CPU/bandwidth, then other MP4/WebM <=1080p as fallback.
         let mut adaptive: Vec<(String, u8, i64)> = Vec::new();
         for f in formats {
             let Some(url) = f.get("url").and_then(|u| u.as_str()) else {
@@ -912,8 +912,8 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
                 } else {
                     5
                 };
-            let dist_from_720 = (720 - height).abs();
-            adaptive.push((url.to_string(), tier, dist_from_720));
+            let dist_from_480 = (480 - height).abs();
+            adaptive.push((url.to_string(), tier, dist_from_480));
         }
         adaptive.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
         for (u, _, _) in adaptive.into_iter().take(4) {

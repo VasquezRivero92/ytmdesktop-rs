@@ -49,6 +49,9 @@ use ytmd_integrations::notifications::show_song_notification;
 use ytmd_integrations::taskbar::TaskbarControls;
 use ytmd_integrations::tray::{AppTray, TrayAction};
 
+type OAuthLoginRx =
+    Option<oneshot::Receiver<Result<(AccountInfo, LibraryData, OAuthTokens), String>>>;
+
 pub struct YtmdApp {
     rt: tokio::runtime::Handle,
     cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
@@ -86,8 +89,7 @@ pub struct YtmdApp {
     account_rx: Option<oneshot::Receiver<Result<Option<AccountInfo>, String>>>,
     verify_import_rx: Option<oneshot::Receiver<Result<(AccountInfo, LibraryData), String>>>,
     browser_login_rx: Option<oneshot::Receiver<Result<(AccountInfo, LibraryData), String>>>,
-    oauth_login_rx:
-        Option<oneshot::Receiver<Result<(AccountInfo, LibraryData, OAuthTokens), String>>>,
+    oauth_login_rx: OAuthLoginRx,
     search_rx: Option<oneshot::Receiver<Result<Vec<SearchResultItem>, String>>>,
     browse_rx: Option<oneshot::Receiver<Result<AlbumOrPlaylistDetail, String>>>,
     lastfm_token_rx: Option<oneshot::Receiver<Result<String, String>>>,
@@ -196,15 +198,19 @@ impl YtmdApp {
             }
         };
 
-        let mut settings_ui = SettingsUiState::default();
-        settings_ui.cookie_draft = initial_config
-            .auth
-            .youtube_cookie
-            .clone()
-            .unwrap_or_default();
-        if initial_config.auth.is_signed_in() {
-            settings_ui.account_info = load_cached_account_info();
-        }
+        let settings_ui = SettingsUiState {
+            cookie_draft: initial_config
+                .auth
+                .youtube_cookie
+                .clone()
+                .unwrap_or_default(),
+            account_info: if initial_config.auth.is_signed_in() {
+                load_cached_account_info()
+            } else {
+                None
+            },
+            ..Default::default()
+        };
 
         let app_logo = image::load_from_memory(include_bytes!("../../../../assets/icons/ytmd.png"))
             .ok()
@@ -1452,11 +1458,7 @@ impl YtmdApp {
                                 ui.spacing_mut().item_spacing.x = 0.0;
                                 let btn_w = 52.0;
                                 let input_w = (center_rect.width() - btn_w).max(140.0);
-                                let input_fill = if palette.is_light {
-                                    Color32::WHITE
-                                } else {
-                                    Color32::from_rgb(18, 18, 18)
-                                };
+                                let input_fill = palette.bg_surface;
 
                                 egui::Frame::new()
                                     .fill(input_fill)
@@ -1518,11 +1520,9 @@ impl YtmdApp {
                                     Vec2::new(btn_w, 36.0),
                                     egui::Sense::click(),
                                 );
-                                let btn_bg = if btn_resp.hovered() {
-                                    palette.bg_hover
-                                } else {
-                                    palette.bg_elevated
-                                };
+                                let hover = theme::hover(ui, &btn_resp);
+                                let btn_bg =
+                                    theme::mix_color(palette.bg_elevated, palette.accent, hover);
                                 let cap_radius = CornerRadius {
                                     nw: 0,
                                     sw: 0,
@@ -1538,10 +1538,18 @@ impl YtmdApp {
                                 );
                                 let icon_r = egui::Rect::from_center_size(
                                     btn_rect.center(),
-                                    Vec2::splat(18.0),
+                                    Vec2::splat(22.),
                                 );
-                                icons::draw_search(ui.painter(), icon_r, palette.text_primary);
-                                if btn_resp.on_hover_text("Buscar").clicked()
+                                icons::draw_search(ui.painter(), icon_r, theme::ink(btn_bg));
+                                let search_label = if theme::display(ui.ctx()).english {
+                                    "Search"
+                                } else {
+                                    "Buscar"
+                                };
+                                if btn_resp
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(search_label)
+                                    .clicked()
                                     && !self.views.search_query.trim().is_empty()
                                 {
                                     trigger_top_search = true;
@@ -1742,7 +1750,7 @@ impl YtmdApp {
                                 }
                                 icons::draw_settings(
                                     ui.painter(),
-                                    set_rect,
+                                    set_rect.shrink(5.),
                                     if on_settings {
                                         palette.text_primary
                                     } else {
@@ -2152,12 +2160,39 @@ impl YtmdApp {
                         let previous_tokens=self.local_config.integrations.companion_auth_tokens.clone();
                         let acts = render_settings(ui, &mut self.local_config, &mut self.settings_ui, &palette);
                         if acts.save_config {
-                            for old in previous_tokens {
-                                if !self.local_config.integrations.companion_auth_tokens.iter().any(|t|t.id==old.id){
-                                    let mut cfg=self.config.blocking_write();
-                                    cfg.integrations.companion_auth_tokens.retain(|t|t.id!=old.id);
-                                    if let Err(e)=ytmd_integrations::vault::delete_secret(&format!("ytmdesktop-rs:remote:{}",old.id)){tracing::warn!(%e,"No se pudo borrar la credencial");}
-                                }
+                            let removed_ids: Vec<String> = previous_tokens
+                                .into_iter()
+                                .filter(|old| {
+                                    !self
+                                        .local_config
+                                        .integrations
+                                        .companion_auth_tokens
+                                        .iter()
+                                        .any(|t| t.id == old.id)
+                                })
+                                .map(|old| old.id)
+                                .collect();
+                            if !removed_ids.is_empty() {
+                                let cfg_arc = self.config.clone();
+                                self.rt.spawn(async move {
+                                    {
+                                        let mut cfg = cfg_arc.write().await;
+                                        cfg.integrations
+                                            .companion_auth_tokens
+                                            .retain(|t| !removed_ids.iter().any(|id| id == &t.id));
+                                    }
+                                    for id in removed_ids {
+                                        let key = format!("ytmdesktop-rs:remote:{id}");
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if let Err(e) =
+                                                ytmd_integrations::vault::delete_secret(&key)
+                                            {
+                                                tracing::warn!(%e, "No se pudo borrar la credencial");
+                                            }
+                                        })
+                                        .await;
+                                    }
+                                });
                             }
                             self.persist_config();
                         }
@@ -2513,22 +2548,5 @@ fn save_local_history(items: &[ytmd_core::PlayerQueueItem]) {
 }
 
 pub fn open_url_in_browser(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open").arg(url).spawn()?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open").arg(url).spawn()?;
-    }
-    Ok(())
+    ytmd_integrations::open_http_url(url)
 }

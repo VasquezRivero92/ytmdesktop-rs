@@ -1,6 +1,6 @@
 [package]
 name = "ytmd-installer"
-version = "4.0.10"
+version = "5.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 

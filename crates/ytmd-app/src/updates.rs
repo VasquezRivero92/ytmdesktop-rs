@@ -36,6 +36,10 @@ fn hex(s: &str, n: usize) -> Result<Vec<u8>> {
 }
 impl Release {
     fn verify(&self, key: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            self.url.starts_with("https://"),
+            "La URL de actualización debe usar HTTPS"
+        );
         let message = format!("{}\n{}\n{}", self.version, self.url, self.sha256);
         signature::UnparsedPublicKey::new(&signature::ED25519, key)
             .verify(message.as_bytes(), &hex(&self.signature, 64)?)
@@ -53,6 +57,34 @@ async fn get(client: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8
     }
     Ok(data)
 }
+async fn download_to_tempfile(
+    client: &reqwest::Client,
+    url: &str,
+    limit: u64,
+    expected_hash: &[u8],
+) -> Result<tempfile::TempPath> {
+    let mut res = client.get(url).send().await?.error_for_status()?;
+    ensure!(res.status().is_success());
+    let mut file = tempfile::Builder::new()
+        .prefix("YTMD-")
+        .suffix(".exe")
+        .tempfile()?;
+    let mut hasher = digest::Context::new(&digest::SHA256);
+    let mut total: u64 = 0;
+    while let Some(chunk) = res.chunk().await? {
+        total = total.saturating_add(chunk.len() as u64);
+        ensure!(
+            total <= limit,
+            "El instalador excede el tamaño máximo permitido"
+        );
+        hasher.update(&chunk);
+        std::io::Write::write_all(&mut file, &chunk)?;
+    }
+    std::io::Write::flush(&mut file)?;
+    file.as_file().sync_all()?;
+    ensure!(hasher.finish().as_ref() == expected_hash);
+    Ok(file.into_temp_path())
+}
 async fn download(url: &str, key: &str) -> Result<()> {
     let client = reqwest::Client::builder()
         .https_only(true)
@@ -64,16 +96,10 @@ async fn download(url: &str, key: &str) -> Result<()> {
     if version(&release.version)? <= version(env!("CARGO_PKG_VERSION"))? {
         return Ok(());
     }
-    let bytes = get(&client, &release.url, 128 * 1024 * 1024).await?;
-    ensure!(digest::digest(&digest::SHA256, &bytes).as_ref() == hash);
-    let mut f = tempfile::Builder::new()
-        .prefix("YTMD-")
-        .suffix(".exe")
-        .tempfile()?;
-    std::io::Write::write_all(&mut f, &bytes)?;
+    let file = download_to_tempfile(&client, &release.url, 128 * 1024 * 1024, &hash).await?;
     *READY.lock().unwrap() = Some(Ready {
         version: release.version,
-        file: f.into_temp_path(),
+        file,
         hash,
     });
     Ok(())
@@ -196,4 +222,25 @@ fn signed_channel_rejects_modified_manifest() {
     r.version = "9.9.9".into();
     assert!(r.verify(key.public_key().as_ref()).is_err());
     assert!(version("3.10.0").unwrap() > version("3.9.9").unwrap());
+}
+
+#[test]
+fn signed_channel_rejects_downgrade_and_non_https_url() {
+    use signature::KeyPair;
+    let key = signature::Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+    let mut r = Release {
+        version: "4.0.10".into(),
+        url: "http://example.invalid/app.exe".into(),
+        sha256: "bb".repeat(32),
+        signature: String::new(),
+    };
+    let msg = format!("{}\n{}\n{}", r.version, r.url, r.sha256);
+    r.signature = key
+        .sign(msg.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|v| format!("{v:02x}"))
+        .collect();
+    assert!(r.verify(key.public_key().as_ref()).is_err());
+    assert!(version("4.0.9").unwrap() <= version("4.0.10").unwrap());
 }

@@ -33,7 +33,7 @@ pub fn find_chromium_browser() -> Option<PathBuf> {
             candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
             candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
         }
-        return candidates.into_iter().find(|p| p.exists());
+        candidates.into_iter().find(|p| p.exists())
     }
     #[cfg(target_os = "macos")]
     {

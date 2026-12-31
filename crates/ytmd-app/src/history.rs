@@ -234,14 +234,12 @@ pub fn start(
                     }
                 }
                 if let Some(id) = row {
-                    if seconds >= 5. || !playing || stop {
-                        if seconds > 0. {
-                            db.execute(
-                                "UPDATE plays SET seconds=seconds+? WHERE id=?",
-                                params![seconds, id],
-                            )?;
-                            seconds = 0.;
-                        }
+                    if (seconds >= 5. || !playing || stop) && seconds > 0. {
+                        db.execute(
+                            "UPDATE plays SET seconds=seconds+? WHERE id=?",
+                            params![seconds, id],
+                        )?;
+                        seconds = 0.;
                     }
                 }
                 if changed && resume && !private {

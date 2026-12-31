@@ -220,6 +220,23 @@ pub async fn refresh_oauth_token(
     client_secret: &str,
     refresh_token: &str,
 ) -> Result<OAuthTokens> {
+    refresh_oauth_token_at(
+        http,
+        GOOGLE_TOKEN_URL,
+        client_id,
+        client_secret,
+        refresh_token,
+    )
+    .await
+}
+
+pub async fn refresh_oauth_token_at(
+    http: &reqwest::Client,
+    token_url: &str,
+    client_id: &str,
+    client_secret: &str,
+    refresh_token: &str,
+) -> Result<OAuthTokens> {
     let mut form = vec![
         ("client_id", client_id),
         ("refresh_token", refresh_token),
@@ -229,13 +246,29 @@ pub async fn refresh_oauth_token(
         form.push(("client_secret", client_secret));
     }
 
-    let resp: TokenEndpointResponse = http
-        .post(GOOGLE_TOKEN_URL)
+    let raw_resp = http
+        .post(token_url)
         .form(&form)
         .send()
-        .await?
-        .json()
-        .await?;
+        .await
+        .context("OAuth token refresh request failed")?;
+    let status = raw_resp.status();
+    let body_bytes = raw_resp
+        .bytes()
+        .await
+        .context("Failed to read OAuth token refresh response")?;
+    if !status.is_success() {
+        if let Ok(err_resp) = serde_json::from_slice::<TokenEndpointResponse>(&body_bytes) {
+            if let Some(err) = err_resp.error {
+                let desc = err_resp.error_description.unwrap_or_default();
+                return Err(anyhow!("Token refresh HTTP {status} ({err}): {desc}"));
+            }
+        }
+        return Err(anyhow!("Token refresh failed with HTTP {status}"));
+    }
+
+    let resp: TokenEndpointResponse = serde_json::from_slice(&body_bytes)
+        .context("Invalid JSON from OAuth token refresh endpoint")?;
 
     if let Some(err) = resp.error {
         let desc = resp.error_description.unwrap_or_default();
@@ -247,6 +280,7 @@ pub async fn refresh_oauth_token(
         access_token: resp.access_token,
         refresh_token: resp
             .refresh_token
+            .filter(|rt| !rt.trim().is_empty())
             .or_else(|| Some(refresh_token.to_string())),
         expires_at: now_unix_secs() + expires_in,
     })

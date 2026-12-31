@@ -59,6 +59,7 @@ pub(crate) fn compute_bottom_right_pos(
     (x, y)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn clamp_pos_to_work_area(
     x: i32,
     y: i32,
@@ -479,17 +480,19 @@ mod imp {
     }
 
     fn create_icon_from_rgba(width: i32, height: i32, rgba: &[u8]) -> anyhow::Result<HICON> {
-        let mut bi = BITMAPV5HEADER::default();
-        bi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
-        bi.bV5Width = width;
-        bi.bV5Height = -height; // top-down DIB
-        bi.bV5Planes = 1;
-        bi.bV5BitCount = 32;
-        bi.bV5Compression = BI_BITFIELDS;
-        bi.bV5RedMask = 0x00FF_0000;
-        bi.bV5GreenMask = 0x0000_FF00;
-        bi.bV5BlueMask = 0x0000_00FF;
-        bi.bV5AlphaMask = 0xFF00_0000;
+        let bi = BITMAPV5HEADER {
+            bV5Size: std::mem::size_of::<BITMAPV5HEADER>() as u32,
+            bV5Width: width,
+            bV5Height: -height, // top-down DIB
+            bV5Planes: 1,
+            bV5BitCount: 32,
+            bV5Compression: BI_BITFIELDS,
+            bV5RedMask: 0x00FF_0000,
+            bV5GreenMask: 0x0000_FF00,
+            bV5BlueMask: 0x0000_00FF,
+            bV5AlphaMask: 0xFF00_0000,
+            ..Default::default()
+        };
 
         let mut bits: *mut c_void = std::ptr::null_mut();
         let hbm_color: HBITMAP = unsafe {
@@ -964,7 +967,12 @@ mod tests {
         ] {
             let rgba = render_icon_rgba(kind);
             assert_eq!(rgba.len(), ICON_SIZE * ICON_SIZE * 4);
-            let opaque_pixels = rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
+            let opaque_pixels = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] == 255)
+                .count();
             assert!(
                 opaque_pixels > 20,
                 "Expected visible opaque pixels for {kind:?}, got {opaque_pixels}"

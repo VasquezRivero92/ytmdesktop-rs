@@ -27,6 +27,7 @@ pub fn extract_sapisid(cookie_header: &str) -> Option<String> {
 /// 1) DevTools "Copy as cURL" (`-H 'cookie: ...'`, `-H "cookie: ..."`, `-b '...'`, `-b "..."`)
 /// 2) Netscape `cookies.txt` export (tab-separated lines for `.youtube.com`)
 /// 3) Direct `Cookie: ...` header or raw `KEY=VALUE; ...` string
+///
 /// Returns `Some(cookie_header)` only if `SAPISID` or `__Secure-3PAPISID` is present.
 pub fn normalize_cookie_input(raw: &str) -> Option<String> {
     let trimmed = raw.trim();

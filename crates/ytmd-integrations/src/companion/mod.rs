@@ -1,10 +1,10 @@
 pub mod api_v1;
 
-use api_v1::{build_router, CompanionSharedState};
+use api_v1::{build_router, CompanionSharedState, MAX_PENDING_AUTH_PROMPTS};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommand, PlayerStateStore};
@@ -30,6 +30,7 @@ impl CompanionServerHandle {
             auth_prompt_tx,
             config,
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
         };
 
         let router = build_router(shared, cors_wildcard);

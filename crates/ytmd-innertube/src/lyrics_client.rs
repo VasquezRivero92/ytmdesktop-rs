@@ -308,34 +308,26 @@ pub async fn fetch_lrclib_lyrics(
     }
 
     let item = candidate?;
-    let result = if let Some(ref synced_raw) = item.synced_lyrics {
-        let lines = parse_lrc(synced_raw);
-        if !lines.is_empty() {
-            SyncedLyrics {
-                lines,
-                plain: item.plain_lyrics,
-                source: "LRCLib".to_string(),
-                synced: true,
-            }
-        } else if let Some(plain) = item.plain_lyrics {
-            SyncedLyrics {
-                lines: Vec::new(),
-                plain: Some(plain),
-                source: "LRCLib".to_string(),
-                synced: false,
-            }
-        } else {
-            return None;
+    let lines = item
+        .synced_lyrics
+        .as_deref()
+        .map(parse_lrc)
+        .unwrap_or_default();
+    let result = if !lines.is_empty() {
+        SyncedLyrics {
+            lines,
+            plain: item.plain_lyrics,
+            source: "LRCLib".to_string(),
+            synced: true,
         }
-    } else if let Some(plain) = item.plain_lyrics {
+    } else {
+        let plain = item.plain_lyrics?;
         SyncedLyrics {
             lines: Vec::new(),
             plain: Some(plain),
             source: "LRCLib".to_string(),
             synced: false,
         }
-    } else {
-        return None;
     };
 
     debug!(

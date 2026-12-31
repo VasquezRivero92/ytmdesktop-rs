@@ -14,12 +14,19 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use ytmd_core::{
     AppConfig, CompanionAuthToken, PendingAuthRequest, PlayerCommand, PlayerEvent, PlayerState,
     PlayerStateStore, RepeatMode,
 };
+
+pub const MAX_TEMP_CODES: usize = 64;
+pub const MAX_APP_ID_LEN: usize = 128;
+pub const MAX_APP_NAME_LEN: usize = 128;
+pub const MAX_PENDING_AUTH_PROMPTS: usize = 8;
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct CompanionSharedState {
@@ -28,6 +35,7 @@ pub struct CompanionSharedState {
     pub auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
     pub config: Arc<RwLock<AppConfig>>,
     pub temp_codes: Arc<RwLock<HashMap<String, TempAuthEntry>>>,
+    pub auth_prompt_permits: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -318,7 +326,13 @@ async fn post_command(
     };
 
     if let Some(c) = cmd {
-        let _ = shared.cmd_tx.send(c);
+        if shared.cmd_tx.send(c).is_err() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "PLAYER_UNAVAILABLE" })),
+            )
+                .into_response();
+        }
         StatusCode::NO_CONTENT.into_response()
     } else {
         (
@@ -361,14 +375,40 @@ async fn post_request_code(
             .into_response();
     }
 
+    let app_id = body.app_id.trim();
+    let app_name = body.app_name.trim();
+    if app_id.is_empty()
+        || app_id.len() > MAX_APP_ID_LEN
+        || app_name.is_empty()
+        || app_name.len() > MAX_APP_NAME_LEN
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_APP_METADATA" })),
+        )
+            .into_response();
+    }
+
+    let now = Instant::now();
     let code = format!("{:04}", rand::thread_rng().gen_range(0..10000));
     let entry = TempAuthEntry {
-        app_id: body.app_id.clone(),
-        app_name: body.app_name,
+        app_id: app_id.to_string(),
+        app_name: app_name.to_string(),
         code: code.clone(),
-        expires_at: Instant::now() + Duration::from_secs(30),
+        expires_at: now + Duration::from_secs(30),
     };
-    shared.temp_codes.write().await.insert(body.app_id, entry);
+    {
+        let mut codes = shared.temp_codes.write().await;
+        codes.retain(|_, v| v.expires_at > now);
+        if codes.len() >= MAX_TEMP_CODES && !codes.contains_key(app_id) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "TOO_MANY_PENDING_CODES" })),
+            )
+                .into_response();
+        }
+        codes.insert(app_id.to_string(), entry);
+    }
 
     Json(RequestCodeResponse { code }).into_response()
 }
@@ -398,7 +438,12 @@ async fn post_request_token(
             .into_response();
     }
 
-    let entry = shared.temp_codes.write().await.remove(&body.app_id);
+    let now = Instant::now();
+    let entry = {
+        let mut codes = shared.temp_codes.write().await;
+        codes.retain(|_, v| v.expires_at > now);
+        codes.remove(body.app_id.trim())
+    };
     let Some(entry) = entry else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -406,13 +451,21 @@ async fn post_request_token(
         )
             .into_response();
     };
-    if entry.code != body.code || Instant::now() > entry.expires_at {
+    if entry.code != body.code || now > entry.expires_at {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "AUTHORIZATION_INVALID" })),
         )
             .into_response();
     }
+
+    let Ok(_permit) = shared.auth_prompt_permits.try_acquire() else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "TOO_MANY_AUTH_PROMPTS" })),
+        )
+            .into_response();
+    };
 
     let (resp_tx, resp_rx) = oneshot::channel();
     let req = PendingAuthRequest {
@@ -425,7 +478,7 @@ async fn post_request_token(
 
     if shared.auth_prompt_tx.send(req).is_err() {
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "AUTHORIZATION_UNAVAILABLE" })),
         )
             .into_response();
@@ -483,30 +536,90 @@ async fn handle_ws(mut socket: WebSocket, shared: CompanionSharedState, headers:
         "event": "state-update",
         "data": transform_player_state(&initial)
     });
-    if socket
-        .send(Message::Text(init_payload.to_string().into()))
-        .await
-        .is_err()
+    if tokio::time::timeout(
+        WS_SEND_TIMEOUT,
+        socket.send(Message::Text(init_payload.to_string().into())),
+    )
+    .await
+    .is_err()
     {
         return;
     }
 
     let mut rx = shared.store.subscribe();
-    while let Ok(ev) = rx.recv().await {
-        if let PlayerEvent::StateChanged(state) = ev {
-            if !check_auth(&headers, &shared.config).await {
-                break;
+    let mut auth_interval = tokio::time::interval(WS_AUTH_CHECK_INTERVAL);
+    auth_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick
+    auth_interval.tick().await;
+
+    loop {
+        tokio::select! {
+            recv_res = rx.recv() => {
+                match recv_res {
+                    Ok(PlayerEvent::StateChanged(state)) => {
+                        if !check_auth(&headers, &shared.config).await {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                        let payload = json!({
+                            "event": "state-update",
+                            "data": transform_player_state(&state)
+                        });
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                socket.send(Message::Text(payload.to_string().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        if !check_auth(&headers, &shared.config).await {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                        let latest = shared.store.get_state().await;
+                        let payload = json!({
+                            "event": "state-update",
+                            "data": transform_player_state(&latest)
+                        });
+                        if !matches!(
+                            tokio::time::timeout(
+                                WS_SEND_TIMEOUT,
+                                socket.send(Message::Text(payload.to_string().into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
             }
-            let payload = json!({
-                "event": "state-update",
-                "data": transform_player_state(&state)
-            });
-            if socket
-                .send(Message::Text(payload.to_string().into()))
-                .await
-                .is_err()
-            {
-                break;
+            ws_msg = socket.recv() => {
+                match ws_msg {
+                    Some(Ok(Message::Ping(data))) => {
+                        if !matches!(
+                            tokio::time::timeout(WS_SEND_TIMEOUT, socket.send(Message::Pong(data))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(_)) => {}
+                }
+            }
+            _ = auth_interval.tick() => {
+                if !check_auth(&headers, &shared.config).await {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
             }
         }
     }
@@ -540,6 +653,7 @@ mod tests {
             auth_prompt_tx: auth_tx,
             config: Arc::new(RwLock::new(cfg)),
             temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
         };
         let app = build_router(shared, true);
         let home = app
@@ -588,5 +702,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authed.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn request_code_prunes_expired_and_enforces_capacity_limit() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let mut cfg = AppConfig::default();
+        cfg.integrations.companion_server_auth_window_enabled = true;
+
+        let temp_codes = Arc::new(RwLock::new(HashMap::new()));
+        // Seed one already-expired entry that should be pruned on next request.
+        temp_codes.write().await.insert(
+            "expired-app".to_string(),
+            TempAuthEntry {
+                app_id: "expired-app".to_string(),
+                app_name: "Expired".to_string(),
+                code: "0000".to_string(),
+                expires_at: Instant::now() - Duration::from_secs(1),
+            },
+        );
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: temp_codes.clone(),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+        };
+        let app = build_router(shared, true);
+
+        for i in 0..MAX_TEMP_CODES {
+            let body = json!({
+                "appId": format!("app-{i}"),
+                "appName": format!("Remote {i}"),
+                "appVersion": "1.0.0"
+            })
+            .to_string();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/v1/auth/requestcode")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Expired entry was pruned; capacity is now exactly MAX_TEMP_CODES.
+        assert!(!temp_codes.read().await.contains_key("expired-app"));
+        assert_eq!(temp_codes.read().await.len(), MAX_TEMP_CODES);
+
+        let overflow_body = json!({
+            "appId": "overflow-app",
+            "appName": "Overflow",
+            "appVersion": "1.0.0"
+        })
+        .to_string();
+        let overflow_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/requestcode")
+                    .header("content-type", "application/json")
+                    .body(Body::from(overflow_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(overflow_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn post_command_returns_503_when_controller_channel_closed() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        drop(cmd_rx);
+        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let mut cfg = AppConfig::default();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: "1".into(),
+                app_id: "app".into(),
+                app_name: "Test".into(),
+                token: "secret-tok".into(),
+            });
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+        };
+        let app = build_router(shared, true);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"play"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

@@ -41,37 +41,37 @@ fn draw_nav_row(
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 38.0), Sense::click());
     let hover = super::theme::hover(ui, &resp);
+    let tint = super::theme::mix_color(palette.bg_sidebar, palette.accent, 0.15);
     if active || hover > 0. {
-        ui.painter().rect_filled(
-            rect,
-            10.,
-            if active {
-                palette.accent_soft
-            } else {
-                palette.bg_hover.gamma_multiply(hover)
-            },
-        );
+        let base = if active { tint } else { palette.bg_sidebar };
+        let target = if active {
+            super::theme::mix_color(tint, palette.accent, 0.08)
+        } else {
+            palette.bg_hover
+        };
+        ui.painter()
+            .rect_filled(rect, 13., super::theme::mix_color(base, target, hover));
     }
-    if active {
+    let center = if collapsed {
+        rect.center()
+    } else {
+        rect.left_center() + Vec2::new(21., 0.)
+    };
+    let fg = if active {
         ui.painter().rect_filled(
-            Rect::from_center_size(rect.left_center() + Vec2::new(1.5, 0.), Vec2::new(3., 18.)),
-            2.,
+            Rect::from_center_size(center, Vec2::splat(29.)),
+            10.,
             palette.accent,
         );
-    }
-    let icon_offset_x = if collapsed {
-        (rect.width() - 20.0) * 0.5
+        super::theme::ink(palette.accent)
     } else {
-        12.0
+        super::theme::mix_color(palette.text_secondary, palette.text_primary, hover)
     };
-    let icon_rect =
-        Rect::from_min_size(rect.min + Vec2::new(icon_offset_x, 9.0), Vec2::splat(20.0));
-    let fg = if active {
-        palette.accent
-    } else {
-        palette.text_primary
-    };
-    draw_icon(ui.painter(), icon_rect, fg);
+    draw_icon(
+        ui.painter(),
+        Rect::from_center_size(center, Vec2::splat(22.)),
+        fg,
+    );
 
     if !collapsed {
         ui.painter().text(
@@ -87,7 +87,9 @@ fn draw_nav_row(
         );
     }
 
-    resp.on_hover_text(label).clicked()
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+        .clicked()
 }
 
 fn draw_section_divider(ui: &mut Ui, palette: &ThemePalette) {
@@ -140,7 +142,8 @@ pub fn render_sidebar(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Section 1: Primary (mirrors Stream-Tube's Home / Shorts / Subscriptions)
-                    let primary_items: [(&str, NavPage, fn(&Painter, Rect, Color32)); 3] = [
+                    type SidebarItem<'a> = (&'a str, NavPage, fn(&Painter, Rect, Color32));
+                    let primary_items: [SidebarItem<'_>; 3] = [
                         (strings.nav_home, NavPage::Home, icons::draw_home),
                         (strings.nav_explore, NavPage::Explore, icons::draw_explore),
                         (
@@ -180,8 +183,8 @@ pub fn render_sidebar(
                             } else {
                                 "TU MÚSICA"
                             },
-                            egui::FontId::proportional(13.5),
-                            palette.text_primary,
+                            egui::FontId::proportional(11.5),
+                            palette.text_secondary,
                         );
                         if hdr_resp.clicked() {
                             *current = NavPage::Library;
@@ -225,7 +228,7 @@ pub fn render_sidebar(
                     }
                     ui.add_space(2.0);
 
-                    let you_items: [(&str, NavPage, fn(&Painter, Rect, Color32)); 4] = [
+                    let you_items: [SidebarItem<'_>; 4] = [
                         (strings.nav_queue, NavPage::Queue, icons::draw_queue),
                         (strings.nav_lyrics, NavPage::Lyrics, icons::draw_lyrics),
                         (
@@ -305,7 +308,7 @@ pub fn render_sidebar(
                             for (mood, icon_fn) in [
                                 (
                                     "Relajación",
-                                    icons::draw_lyrics as fn(&Painter, Rect, Color32),
+                                    icons::draw_waves as fn(&Painter, Rect, Color32),
                                 ),
                                 ("Entrenamiento", icons::draw_disc),
                                 ("Concentración", icons::draw_sliders),

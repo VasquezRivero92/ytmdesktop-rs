@@ -2,10 +2,18 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use reqwest::header::USER_AGENT;
 use reqwest::Client;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
-use tracing::info;
+use tracing::{info, warn};
 use ytmd_core::{DownloadedTrack, PlayerQueueItem};
+
+static INDEX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn index_lock() -> &'static Mutex<()> {
+    INDEX_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 pub struct DownloadManager {
     dir: PathBuf,
@@ -21,13 +29,32 @@ impl DownloadManager {
     }
 
     pub fn list(&self) -> Vec<DownloadedTrack> {
-        let raw = match std::fs::read_to_string(self.index_path()) {
+        let _guard = index_lock().lock().unwrap_or_else(|e| e.into_inner());
+        self.load_index_locked()
+    }
+
+    fn load_index_locked(&self) -> Vec<DownloadedTrack> {
+        let path = self.index_path();
+        let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let mut tracks: Vec<DownloadedTrack> = serde_json::from_str(&raw).unwrap_or_default();
-        tracks.retain(|t| Path::new(&t.file_path).exists());
-        tracks
+        match serde_json::from_str::<Vec<DownloadedTrack>>(&raw) {
+            Ok(mut tracks) => {
+                tracks.retain(|t| Path::new(&t.file_path).exists());
+                tracks
+            }
+            Err(e) => {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let quarantined = self.dir.join(format!("downloads_index.corrupt.{ts}.json"));
+                let _ = std::fs::rename(&path, &quarantined);
+                warn!(error = %e, "Corrupt downloads_index.json quarantined");
+                Vec::new()
+            }
+        }
     }
 
     pub fn local_path(&self, video_id: &str) -> Option<PathBuf> {
@@ -38,13 +65,77 @@ impl DownloadManager {
             .filter(|p| p.exists())
     }
 
-    fn save_index(&self, tracks: &[DownloadedTrack]) -> Result<()> {
+    fn save_index_locked(&self, tracks: &[DownloadedTrack]) -> Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let json = serde_json::to_string_pretty(tracks)?;
-        std::fs::write(self.index_path(), json)?;
-        Ok(())
+        let nonce: u64 = rand::random();
+        let temp_path = self.dir.join(format!(
+            "downloads_index.{}.{nonce:016x}.tmp",
+            std::process::id()
+        ));
+        {
+            let mut f = std::fs::File::create(&temp_path)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+
+        let target = self.index_path();
+        let backup = self.dir.join(format!(
+            "downloads_index.{}.{nonce:016x}.bak",
+            std::process::id()
+        ));
+        let had_target = target.exists();
+        if had_target {
+            if let Err(e) = std::fs::rename(&target, &backup) {
+                let _ = std::fs::remove_file(&temp_path);
+                return Err(e).context("Failed staging previous downloads index");
+            }
+        }
+
+        match std::fs::rename(&temp_path, &target) {
+            Ok(()) => {
+                if had_target {
+                    let _ = std::fs::remove_file(&backup);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if had_target {
+                    let _ = std::fs::rename(&backup, &target);
+                }
+                let _ = std::fs::remove_file(&temp_path);
+                Err(e).context("Failed committing downloads index")
+            }
+        }
     }
 
+    fn upsert_index(&self, track: DownloadedTrack) -> Result<()> {
+        let _guard = index_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_index_locked();
+        list.retain(|t| t.video_id != track.video_id);
+        list.insert(0, track);
+        self.save_index_locked(&list)
+    }
+
+    pub fn reconcile_orphans(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_part = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext == "part");
+            if is_part && std::fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn download_stream(
         &self,
         http: &Client,
@@ -70,7 +161,11 @@ impl DownloadManager {
 
         let safe_name = sanitize_filename(&format!("{author} - {title} [{video_id}]"));
         let dest = self.dir.join(format!("{safe_name}.{ext}"));
-        let temp_dest = self.dir.join(format!("{safe_name}.{ext}.part"));
+        let nonce: u64 = rand::random();
+        let temp_dest = self.dir.join(format!(
+            "{safe_name}.{ext}.{}.{nonce:016x}.part",
+            std::process::id()
+        ));
 
         let resp = http
             .get(stream_url)
@@ -107,14 +202,33 @@ impl DownloadManager {
         file.flush()
             .await
             .context("Failed flushing downloaded audio")?;
+        file.sync_all()
+            .await
+            .context("Failed syncing downloaded audio")?;
         drop(file);
 
-        if dest.exists() {
-            let _ = tokio::fs::remove_file(&dest).await;
+        let backup_dest = self.dir.join(format!(
+            "{safe_name}.{ext}.{}.{nonce:016x}.bak",
+            std::process::id()
+        ));
+        let had_dest = dest.exists();
+        if had_dest {
+            if let Err(e) = tokio::fs::rename(&dest, &backup_dest).await {
+                let _ = tokio::fs::remove_file(&temp_dest).await;
+                return Err(e).with_context(|| format!("Failed staging {}", dest.display()));
+            }
         }
-        tokio::fs::rename(&temp_dest, &dest)
-            .await
-            .with_context(|| format!("Failed finalizing {}", dest.display()))?;
+
+        if let Err(e) = tokio::fs::rename(&temp_dest, &dest).await {
+            if had_dest {
+                let _ = tokio::fs::rename(&backup_dest, &dest).await;
+            }
+            let _ = tokio::fs::remove_file(&temp_dest).await;
+            return Err(e).with_context(|| format!("Failed finalizing {}", dest.display()));
+        }
+        if had_dest {
+            let _ = tokio::fs::remove_file(&backup_dest).await;
+        }
 
         let track = DownloadedTrack {
             video_id: video_id.to_string(),
@@ -128,22 +242,20 @@ impl DownloadManager {
             downloaded_at: chrono::Utc::now().timestamp(),
         };
 
-        let mut list = self.list();
-        list.retain(|t| t.video_id != video_id);
-        list.insert(0, track.clone());
-        self.save_index(&list)?;
+        self.upsert_index(track.clone())?;
 
         info!("Downloaded offline track '{}' to {}", title, dest.display());
         Ok(track)
     }
 
     pub fn delete(&self, video_id: &str) -> Result<Vec<DownloadedTrack>> {
-        let mut list = self.list();
+        let _guard = index_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let mut list = self.load_index_locked();
         if let Some(pos) = list.iter().position(|t| t.video_id == video_id) {
             let removed = list.remove(pos);
             let _ = std::fs::remove_file(&removed.file_path);
         }
-        self.save_index(&list)?;
+        self.save_index_locked(&list)?;
         Ok(list)
     }
 }
@@ -210,6 +322,95 @@ mod tests {
         assert!(content.contains("#PLAYLIST:My Mix"));
         assert!(content.contains("#EXTINF:200,Artist A - Song A"));
         assert!(content.contains("https://music.youtube.com/watch?v=abc12345678"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_index_updates_do_not_lose_entries() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytmd_test_dl_idx_{}_{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..20 {
+            let dir_c = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let file_path = dir_c.join(format!("track_{i}.m4a"));
+                std::fs::write(&file_path, b"audio").unwrap();
+                let dm = DownloadManager::new(dir_c);
+                dm.upsert_index(DownloadedTrack {
+                    video_id: format!("vid_{i}"),
+                    title: format!("Song {i}"),
+                    author: "Artist".to_string(),
+                    album: None,
+                    duration_seconds: 120,
+                    thumbnail_url: None,
+                    file_path: file_path.to_string_lossy().to_string(),
+                    file_size_bytes: 5,
+                    downloaded_at: i,
+                })
+                .unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let dm = DownloadManager::new(dir.clone());
+        let listed = dm.list();
+        assert_eq!(listed.len(), 20);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_download_preserves_existing_file_and_cleans_part() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!(
+            "ytmd_test_dl_fail_{}_{:x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing_path = dir.join("Artist - Song [vid_keep].m4a");
+        std::fs::write(&existing_path, b"original_good_bytes").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let dm = DownloadManager::new(dir.clone());
+        let http = Client::new();
+        let err = dm
+            .download_stream(
+                &http,
+                "vid_keep",
+                "Song",
+                "Artist",
+                None,
+                100,
+                None,
+                &format!("http://{addr}/stream"),
+                "audio/mp4",
+                "test",
+            )
+            .await;
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read(&existing_path).unwrap(),
+            b"original_good_bytes"
+        );
+        assert_eq!(dm.reconcile_orphans(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

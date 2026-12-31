@@ -1,5 +1,6 @@
 use rodio::Source;
 use std::f32::consts::PI;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ytmd_core::EQ_BAND_FREQS;
@@ -29,7 +30,8 @@ impl Default for DspSettings {
 
 #[derive(Clone, Default)]
 pub struct SharedDsp {
-    spectrum_requested: Arc<std::sync::atomic::AtomicBool>,
+    spectrum_requested: Arc<AtomicBool>,
+    settings_gen: Arc<AtomicU64>,
     analysis: Arc<Mutex<(std::collections::VecDeque<f32>, f32)>>,
     pub settings: Arc<Mutex<DspSettings>>,
     pub spectrum: Arc<Mutex<[f32; VISUALIZER_BANDS]>>,
@@ -47,6 +49,7 @@ impl SharedDsp {
                 *dst = src.clamp(-12.0, 12.0);
             }
             s.generation = s.generation.wrapping_add(1);
+            self.settings_gen.store(s.generation, Ordering::Release);
         }
     }
 
@@ -54,6 +57,7 @@ impl SharedDsp {
         if let Ok(mut s) = self.settings.lock() {
             s.normalize_volume = enabled;
             s.generation = s.generation.wrapping_add(1);
+            self.settings_gen.store(s.generation, Ordering::Release);
         }
     }
 
@@ -61,6 +65,7 @@ impl SharedDsp {
         if let Ok(mut s) = self.settings.lock() {
             s.skip_silence = enabled;
             s.generation = s.generation.wrapping_add(1);
+            self.settings_gen.store(s.generation, Ordering::Release);
         }
     }
 
@@ -252,7 +257,11 @@ impl<S: Source<Item = f32>> DspSource<S> {
     }
 
     fn sync_settings(&mut self) {
-        let snap = match self.shared.settings.lock() {
+        let current_gen = self.shared.settings_gen.load(Ordering::Acquire);
+        if current_gen == self.last_gen {
+            return;
+        }
+        let snap = match self.shared.settings.try_lock() {
             Ok(g) => {
                 if g.generation == self.last_gen {
                     return;
@@ -318,7 +327,7 @@ impl<S: Source<Item = f32>> DspSource<S> {
             bands[b_idx] = norm;
         }
 
-        if let Ok(mut sp) = self.shared.spectrum.lock() {
+        if let Ok(mut sp) = self.shared.spectrum.try_lock() {
             for i in 0..VISUALIZER_BANDS {
                 let target = bands[i];
                 if target > sp[i] {
@@ -355,18 +364,14 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
                     let max_skip = 1024 * self.channels;
                     let mut skipped = 0usize;
                     while skipped < max_skip {
-                        match self.inner.next() {
-                            Some(next_s) => {
-                                skipped += 1;
-                                if next_s.abs() >= WAKE_AMP {
-                                    self.silence_samples = 0;
-                                    sample = next_s;
-                                    break;
-                                }
-                                sample = next_s;
-                            }
-                            None => return None,
+                        let next_s = self.inner.next()?;
+                        skipped += 1;
+                        if next_s.abs() >= WAKE_AMP {
+                            self.silence_samples = 0;
+                            sample = next_s;
+                            break;
                         }
+                        sample = next_s;
                     }
                 }
             } else {
@@ -377,8 +382,8 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
         let ch = self.cur_channel;
         if self.eq_enabled {
             let st = &mut self.states[ch];
-            for band in 0..10 {
-                sample = st[band].process(sample, &self.coeffs[band]);
+            for (filter, coeff) in st.iter_mut().zip(self.coeffs.iter()) {
+                sample = filter.process(sample, coeff);
             }
         }
 
@@ -575,5 +580,30 @@ mod tests {
             samples.len()
         );
         assert!(samples.iter().filter(|&&s| s > 0.3).count() >= 990);
+    }
+
+    #[test]
+    fn dsp_next_never_blocks_when_locks_are_held() {
+        let shared = SharedDsp::new();
+        shared.spectrum_snapshot();
+        shared.set_equalizer(true, [3.0; 10]);
+
+        let src = SineSource {
+            freq: 440.0,
+            rate: 48000,
+            idx: 0,
+            total: 4096,
+        };
+        let mut dsp = DspSource::new(src, shared.clone());
+
+        // Request spectrum while unlocked, then hold both mutexes on the same thread;
+        // DspSource::next must not deadlock.
+        shared.spectrum_snapshot();
+        let _settings_guard = shared.settings.lock().unwrap();
+        let _spectrum_guard = shared.spectrum.lock().unwrap();
+        shared.settings_gen.store(99, Ordering::Release);
+
+        let count = dsp.by_ref().take(4096).count();
+        assert_eq!(count, 4096);
     }
 }

@@ -76,8 +76,7 @@ impl ListenBrainzHandle {
                     }
 
                     if !scrobbled && st.track_state == VideoState::Playing {
-                        let threshold =
-                            (details.duration_seconds as f64 * 0.5).min(240.0).max(30.0);
+                        let threshold = (details.duration_seconds as f64 * 0.5).clamp(30.0, 240.0);
                         if st.video_progress >= threshold {
                             scrobbled = true;
                             let now = SystemTime::now()

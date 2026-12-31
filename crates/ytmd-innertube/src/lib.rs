@@ -8,7 +8,7 @@ pub mod sponsorblock;
 pub mod types;
 
 use crate::auth::build_auth_header;
-use crate::oauth::{now_unix_secs, parse_iso8601_duration, refresh_oauth_token, OAuthState};
+use crate::oauth::{now_unix_secs, parse_iso8601_duration, refresh_oauth_token_at, OAuthState};
 use crate::parser::{
     parse_account_info, parse_grid_shelves, parse_home_shelves, parse_lyrics,
     parse_playlist_or_album, parse_search_results, parse_watch_next, pick_audio_stream_candidates,
@@ -17,9 +17,11 @@ use crate::parser::{
 use crate::types::{AudioStreamInfo, InnerTubeClientKind};
 use anyhow::{anyhow, Context, Result};
 use reqwest::header::{
-    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, USER_AGENT,
+    HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, COOKIE, ORIGIN, REFERER, RETRY_AFTER,
+    USER_AGENT,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -31,18 +33,98 @@ use ytmd_core::{
 
 const INNERTUBE_BASE: &str = "https://music.youtube.com/youtubei/v1";
 const YT_INNERTUBE_BASE: &str = "https://www.youtube.com/youtubei/v1";
+const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const VISITOR_DATA_TTL: Duration = Duration::from_secs(30 * 60);
 const VIEW_CACHE_TTL: Duration = Duration::from_secs(3 * 60);
+const MAX_INNERTUBE_JSON_BYTES: usize = 8 * 1024 * 1024;
+
+pub type TokenRefreshHook = Arc<dyn Fn(OAuthTokens) + Send + Sync>;
+type CachedShelves = Arc<RwLock<Option<(Vec<ShelfSection>, Instant)>>>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ApiError {
+    #[error("InnerTube {endpoint} unauthorized (HTTP {status})")]
+    Unauthorized { endpoint: String, status: u16 },
+    #[error("InnerTube {endpoint} rate-limited (HTTP 429, retry_after={retry_after_secs:?}s)")]
+    RateLimited {
+        endpoint: String,
+        retry_after_secs: Option<u64>,
+    },
+    #[error(
+        "InnerTube {endpoint} server error (HTTP {status}, retry_after={retry_after_secs:?}s)"
+    )]
+    ServerError {
+        endpoint: String,
+        status: u16,
+        retry_after_secs: Option<u64>,
+    },
+    #[error("InnerTube {endpoint} returned HTTP {status}: {summary}")]
+    HttpStatus {
+        endpoint: String,
+        status: u16,
+        summary: String,
+    },
+    #[error("InnerTube {endpoint} response exceeded {limit_bytes} bytes")]
+    ResponseTooLarge {
+        endpoint: String,
+        limit_bytes: usize,
+    },
+    #[error("InnerTube {endpoint} returned invalid JSON: {detail}")]
+    InvalidJson { endpoint: String, detail: String },
+    #[error("InnerTube {endpoint} network error: {detail}")]
+    Network { endpoint: String, detail: String },
+}
+
+fn redact_sensitive(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        if let Some(prefix_idx) = word.find("://") {
+            let after_scheme = &word[prefix_idx + 3..];
+            if let Some(q_idx) = after_scheme.find('?') {
+                out.push_str(&word[..prefix_idx + 3 + q_idx]);
+                out.push_str("?<redacted>");
+                continue;
+            }
+        }
+        if word.starts_with("ya29.") || word.starts_with("1//") || word.len() > 160 {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(word);
+        }
+    }
+    out
+}
+
+fn is_idempotent_endpoint(endpoint: &str) -> bool {
+    matches!(
+        endpoint,
+        "search" | "browse" | "next" | "player" | "visitor_id"
+    )
+}
+
+fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
 
 #[derive(Clone)]
 pub struct InnerTubeClient {
     http: reqwest::Client,
     cookie: Arc<RwLock<Option<String>>>,
     oauth: Arc<RwLock<Option<OAuthState>>>,
+    auth_epoch: Arc<AtomicU64>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    oauth_token_url: Arc<String>,
+    on_tokens_refreshed: Arc<RwLock<Option<TokenRefreshHook>>>,
     visitor_data: Arc<RwLock<Option<(String, Instant)>>>,
     next_stream: Arc<RwLock<Option<(String, AudioStreamInfo, Instant)>>>,
-    home_cache: Arc<RwLock<Option<(Vec<ShelfSection>, Instant)>>>,
-    explore_cache: Arc<RwLock<Option<(Vec<ShelfSection>, Instant)>>>,
+    home_cache: CachedShelves,
+    explore_cache: CachedShelves,
     library_cache: Arc<RwLock<Option<(LibraryData, Instant)>>>,
 }
 
@@ -63,12 +145,26 @@ impl InnerTubeClient {
             http,
             cookie: Arc::new(RwLock::new(cookie)),
             oauth: Arc::new(RwLock::new(None)),
+            auth_epoch: Arc::new(AtomicU64::new(0)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            oauth_token_url: Arc::new(GOOGLE_TOKEN_URL.to_string()),
+            on_tokens_refreshed: Arc::new(RwLock::new(None)),
             visitor_data: Arc::new(RwLock::new(None)),
             next_stream: Arc::default(),
             home_cache: Arc::new(RwLock::new(None)),
             explore_cache: Arc::new(RwLock::new(None)),
             library_cache: Arc::new(RwLock::new(None)),
         })
+    }
+
+    pub async fn set_token_refresh_hook(&self, hook: TokenRefreshHook) {
+        *self.on_tokens_refreshed.write().await = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_oauth_token_url(mut self, url: String) -> Self {
+        self.oauth_token_url = Arc::new(url);
+        self
     }
 
     pub async fn remember_next(&self, id: String, stream: AudioStreamInfo) {
@@ -99,16 +195,19 @@ impl InnerTubeClient {
     }
 
     pub async fn set_cookie(&self, cookie: Option<String>) {
+        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         *self.cookie.write().await = cookie;
         self.clear_cache().await;
     }
 
     pub async fn set_oauth_state(&self, state: Option<OAuthState>) {
+        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         *self.oauth.write().await = state;
         self.clear_cache().await;
     }
 
     pub async fn clear_auth(&self) {
+        self.auth_epoch.fetch_add(1, Ordering::AcqRel);
         *self.cookie.write().await = None;
         *self.oauth.write().await = None;
         self.clear_cache().await;
@@ -128,20 +227,60 @@ impl InnerTubeClient {
     }
 
     pub async fn get_valid_access_token(&self) -> Result<Option<(String, Option<OAuthTokens>)>> {
-        let current = self.oauth.read().await.clone();
-        let Some(mut st) = current else {
-            return Ok(None);
-        };
-        if st.tokens.expires_at - now_unix_secs() < 60 {
-            if let Some(ref rt) = st.tokens.refresh_token {
-                let refreshed =
-                    refresh_oauth_token(&self.http, &st.client_id, &st.client_secret, rt).await?;
-                st.tokens = refreshed.clone();
-                *self.oauth.write().await = Some(st);
-                return Ok(Some((refreshed.access_token.clone(), Some(refreshed))));
+        {
+            let guard = self.oauth.read().await;
+            let Some(ref st) = *guard else {
+                return Ok(None);
+            };
+            if st.tokens.expires_at - now_unix_secs() >= 60 {
+                return Ok(Some((st.tokens.access_token.clone(), None)));
             }
         }
-        Ok(Some((st.tokens.access_token, None)))
+
+        let _refresh_guard = self.refresh_lock.lock().await;
+        let epoch = self.auth_epoch.load(Ordering::Acquire);
+        let (client_id, client_secret, rt) = {
+            let guard = self.oauth.read().await;
+            let Some(ref st) = *guard else {
+                return Ok(None);
+            };
+            if st.tokens.expires_at - now_unix_secs() >= 60 {
+                return Ok(Some((st.tokens.access_token.clone(), None)));
+            }
+            let Some(ref rt) = st.tokens.refresh_token else {
+                return Ok(Some((st.tokens.access_token.clone(), None)));
+            };
+            (st.client_id.clone(), st.client_secret.clone(), rt.clone())
+        };
+
+        let mut refreshed = refresh_oauth_token_at(
+            &self.http,
+            &self.oauth_token_url,
+            &client_id,
+            &client_secret,
+            &rt,
+        )
+        .await?;
+
+        {
+            let mut guard = self.oauth.write().await;
+            if self.auth_epoch.load(Ordering::Acquire) != epoch {
+                return Ok(None);
+            }
+            let Some(ref mut st) = *guard else {
+                return Ok(None);
+            };
+            if refreshed.refresh_token.is_none() {
+                refreshed.refresh_token = st.tokens.refresh_token.clone();
+            }
+            st.tokens = refreshed.clone();
+        }
+
+        if let Some(hook) = self.on_tokens_refreshed.read().await.as_ref().cloned() {
+            hook(refreshed.clone());
+        }
+
+        Ok(Some((refreshed.access_token.clone(), Some(refreshed))))
     }
 
     async fn get_visitor_data(&self, force_refresh: bool) -> Option<String> {
@@ -296,30 +435,129 @@ impl InnerTubeClient {
             obj.insert("context".to_string(), context);
         }
         let url = format!("{base}/{endpoint}?prettyPrint=false");
-        let headers = self
-            .build_headers_with_auth(kind, visitor_data.as_deref(), include_auth)
-            .await;
-        let resp = self
-            .http
-            .post(&url)
-            .headers(headers)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("InnerTube request failed: {endpoint}"))?;
+        let max_attempts = if is_idempotent_endpoint(endpoint) {
+            3
+        } else {
+            1
+        };
+        let mut last_err: Option<ApiError> = None;
+        for attempt in 0..max_attempts {
+            if attempt > 0 {
+                let base_ms = 250u64 * (1u64 << (attempt - 1));
+                let jitter_ms = rand::random::<u64>() % 120;
+                let delay = match &last_err {
+                    Some(
+                        ApiError::RateLimited {
+                            retry_after_secs: Some(s),
+                            ..
+                        }
+                        | ApiError::ServerError {
+                            retry_after_secs: Some(s),
+                            ..
+                        },
+                    ) => Duration::from_secs((*s).min(5)),
+                    _ => Duration::from_millis(base_ms + jitter_ms),
+                };
+                tokio::time::sleep(delay).await;
+            }
 
-        let status = resp.status();
-        let json: Value = resp
-            .json()
-            .await
-            .with_context(|| format!("Invalid JSON from InnerTube: {endpoint}"))?;
+            let headers = self
+                .build_headers_with_auth(kind, visitor_data.as_deref(), include_auth)
+                .await;
+            let resp = match self
+                .http
+                .post(&url)
+                .headers(headers)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let err = ApiError::Network {
+                        endpoint: endpoint.to_string(),
+                        detail: redact_sensitive(&e.without_url().to_string()),
+                    };
+                    last_err = Some(err);
+                    continue;
+                }
+            };
 
-        if !status.is_success() {
-            return Err(anyhow!(
-                "InnerTube {endpoint} returned HTTP {status}: {json}"
-            ));
+            let status = resp.status();
+            let status_code = status.as_u16();
+            let retry_after_secs = parse_retry_after_secs(resp.headers());
+
+            if status == reqwest::StatusCode::UNAUTHORIZED
+                || status == reqwest::StatusCode::FORBIDDEN
+            {
+                return Err(ApiError::Unauthorized {
+                    endpoint: endpoint.to_string(),
+                    status: status_code,
+                }
+                .into());
+            }
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_err = Some(ApiError::RateLimited {
+                    endpoint: endpoint.to_string(),
+                    retry_after_secs,
+                });
+                continue;
+            }
+            if status.is_server_error() {
+                last_err = Some(ApiError::ServerError {
+                    endpoint: endpoint.to_string(),
+                    status: status_code,
+                    retry_after_secs,
+                });
+                continue;
+            }
+
+            if let Some(cl) = resp.content_length() {
+                if cl > MAX_INNERTUBE_JSON_BYTES as u64 {
+                    return Err(ApiError::ResponseTooLarge {
+                        endpoint: endpoint.to_string(),
+                        limit_bytes: MAX_INNERTUBE_JSON_BYTES,
+                    }
+                    .into());
+                }
+            }
+
+            let bytes = resp.bytes().await.map_err(|e| ApiError::Network {
+                endpoint: endpoint.to_string(),
+                detail: redact_sensitive(&e.without_url().to_string()),
+            })?;
+            if bytes.len() > MAX_INNERTUBE_JSON_BYTES {
+                return Err(ApiError::ResponseTooLarge {
+                    endpoint: endpoint.to_string(),
+                    limit_bytes: MAX_INNERTUBE_JSON_BYTES,
+                }
+                .into());
+            }
+
+            if !status.is_success() {
+                let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(160)]);
+                return Err(ApiError::HttpStatus {
+                    endpoint: endpoint.to_string(),
+                    status: status_code,
+                    summary: redact_sensitive(&preview),
+                }
+                .into());
+            }
+
+            let json: Value =
+                serde_json::from_slice(&bytes).map_err(|e| ApiError::InvalidJson {
+                    endpoint: endpoint.to_string(),
+                    detail: e.to_string(),
+                })?;
+            return Ok(json);
         }
-        Ok(json)
+
+        Err(last_err
+            .unwrap_or_else(|| ApiError::Network {
+                endpoint: endpoint.to_string(),
+                detail: "unknown error".to_string(),
+            })
+            .into())
     }
 
     pub async fn search(&self, query: &str, filter: SearchFilter) -> Result<Vec<SearchResultItem>> {
@@ -735,7 +973,10 @@ impl InnerTubeClient {
             body["videoId"] = json!(vid);
         }
         if let Some(pid) = playlist_id {
-            body["playlistId"] = json!(pid);
+            let normalized_pid = pid.strip_prefix("VL").unwrap_or(pid);
+            if !normalized_pid.is_empty() {
+                body["playlistId"] = json!(normalized_pid);
+            }
         }
         let resp = self
             .post_innertube(INNERTUBE_BASE, "next", InnerTubeClientKind::WebRemix, body)
@@ -1063,16 +1304,17 @@ impl InnerTubeClient {
                             best_verified_audio = Some(stream);
                         }
                         // Once we are already past authenticated attempts and have a verified audio stream, stop.
-                        if !use_auth && best_verified_audio.is_some() {
-                            let chosen = best_verified_audio.unwrap();
-                            debug!(
-                                ?kind,
-                                video_id,
-                                mime = %chosen.mime_type,
-                                bitrate_kbps = chosen.bitrate / 1000,
-                                "Resolved best available verified audio stream"
-                            );
-                            return Ok(chosen);
+                        if !use_auth {
+                            if let Some(chosen) = best_verified_audio {
+                                debug!(
+                                    ?kind,
+                                    video_id,
+                                    mime = %chosen.mime_type,
+                                    bitrate_kbps = chosen.bitrate / 1000,
+                                    "Resolved best available verified audio stream"
+                                );
+                                return Ok(chosen);
+                            }
                         }
                         // Only check the highest valid adaptive candidate per client attempt.
                         break;
@@ -1288,5 +1530,217 @@ mod prefetch_tests {
             Instant::now() - Duration::from_secs(181),
         ));
         assert!(client.take_next("a").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn oauth_refresh_single_flight_coalesces_20_concurrent_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_srv = hits.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits_srv = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let n = hits_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let body = format!(r#"{{"access_token":"fresh_tok_{n}","expires_in":3600}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = InnerTubeClient::new(None)
+            .unwrap()
+            .with_oauth_token_url(format!("http://{addr}/token"));
+        let hook_calls = Arc::new(AtomicU64::new(0));
+        let hook_calls_c = hook_calls.clone();
+        client
+            .set_token_refresh_hook(Arc::new(move |tokens| {
+                assert_eq!(tokens.access_token, "fresh_tok_1");
+                assert_eq!(tokens.refresh_token.as_deref(), Some("rt_keep"));
+                hook_calls_c.fetch_add(1, Ordering::AcqRel);
+            }))
+            .await;
+        client
+            .set_oauth_state(Some(OAuthState {
+                client_id: "cid".into(),
+                client_secret: String::new(),
+                tokens: OAuthTokens {
+                    access_token: "stale".into(),
+                    refresh_token: Some("rt_keep".into()),
+                    expires_at: now_unix_secs() - 10,
+                },
+            }))
+            .await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..20 {
+            let c = client.clone();
+            tasks.push(tokio::spawn(async move {
+                c.get_valid_access_token().await.unwrap().unwrap().0
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), "fresh_tok_1");
+        }
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        assert_eq!(hook_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn oauth_logout_during_refresh_does_not_resurrect_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let body = r#"{"access_token":"zombie_token","expires_in":3600}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = InnerTubeClient::new(None)
+            .unwrap()
+            .with_oauth_token_url(format!("http://{addr}/token"));
+        client
+            .set_oauth_state(Some(OAuthState {
+                client_id: "cid".into(),
+                client_secret: String::new(),
+                tokens: OAuthTokens {
+                    access_token: "stale".into(),
+                    refresh_token: Some("rt".into()),
+                    expires_at: now_unix_secs() - 10,
+                },
+            }))
+            .await;
+
+        let c_clone = client.clone();
+        let refresh_task = tokio::spawn(async move { c_clone.get_valid_access_token().await });
+        started_rx.await.unwrap();
+        client.clear_auth().await;
+
+        let res = refresh_task.await.unwrap().unwrap();
+        assert!(res.is_none());
+        assert!(!client.has_auth().await);
+    }
+
+    #[tokio::test]
+    async fn innertube_error_classification_handles_html_503_invalid_json_401_and_429() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve_once(raw_http: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(raw_http.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}")
+        }
+
+        let client = InnerTubeClient::new(None).unwrap();
+
+        let base_503 = serve_once(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 19\r\nConnection: close\r\n\r\n<html>503</html>\r\n",
+        )
+        .await;
+        let err_503 = client
+            .post_innertube_with_auth(
+                &base_503,
+                "rate",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_503.downcast_ref::<ApiError>(),
+            Some(ApiError::ServerError { status: 503, .. })
+        ));
+
+        let base_401 = serve_once(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let err_401 = client
+            .post_innertube_with_auth(
+                &base_401,
+                "rate",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_401.downcast_ref::<ApiError>(),
+            Some(ApiError::Unauthorized { status: 401, .. })
+        ));
+
+        let base_429 = serve_once(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let err_429 = client
+            .post_innertube_with_auth(
+                &base_429,
+                "rate",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_429.downcast_ref::<ApiError>(),
+            Some(ApiError::RateLimited {
+                retry_after_secs: Some(7),
+                ..
+            })
+        ));
+
+        let base_bad_json = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{not_json!!",
+        )
+        .await;
+        let err_json = client
+            .post_innertube_with_auth(
+                &base_bad_json,
+                "rate",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err_json.downcast_ref::<ApiError>(),
+            Some(ApiError::InvalidJson { .. })
+        ));
     }
 }

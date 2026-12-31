@@ -891,6 +891,7 @@ pub fn render_equalizer_view(
                 let mut eq_changed = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
+                    #[allow(clippy::needless_range_loop)]
                     for i in 0..10 {
                         ui.vertical(|ui| {
                             ui.label(
@@ -1049,7 +1050,7 @@ pub fn render_downloads_view(
     }
 
     ScrollArea::vertical().show(ui, |ui| {
-        for track in downloads {
+        for (idx, track) in downloads.iter().enumerate() {
             egui::Frame::new()
                 .fill(palette.bg_surface)
                 .stroke(Stroke::new(1.0_f32, palette.border_subtle))
@@ -1101,8 +1102,36 @@ pub fn render_downloads_view(
                                 )
                                 .clicked()
                             {
-                                let _ = cmd_tx.send(PlayerCommand::PlayVideo {
-                                    video_id: track.video_id.clone(),
+                                let items: Vec<ytmd_core::PlayerQueueItem> = downloads
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, d)| ytmd_core::PlayerQueueItem {
+                                        thumbnails: d
+                                            .thumbnail_url
+                                            .clone()
+                                            .map(|url| {
+                                                vec![ytmd_core::Thumbnail {
+                                                    url,
+                                                    width: 544,
+                                                    height: 544,
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                        title: d.title.clone(),
+                                        author: d.author.clone(),
+                                        duration: format_duration(d.duration_seconds),
+                                        duration_seconds: d.duration_seconds,
+                                        selected: i == idx,
+                                        video_id: d.video_id.clone(),
+                                        album: d.album.clone(),
+                                        album_id: None,
+                                        channel_id: None,
+                                        counterparts: None,
+                                    })
+                                    .collect();
+                                let _ = cmd_tx.send(PlayerCommand::PlayTrackList {
+                                    items,
+                                    start_index: idx,
                                     playlist_id: None,
                                 });
                             }

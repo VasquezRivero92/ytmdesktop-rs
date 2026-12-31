@@ -208,22 +208,21 @@ pub fn render_player_bar(
                     let (play_rect, play_resp) =
                         ui.allocate_exact_size(Vec2::splat(play_size), Sense::click());
                     let hover = super::theme::hover(ui, &play_resp);
+                    let fill =
+                        super::theme::mix_color(palette.accent, palette.text_primary, hover * 0.16);
+                    let radius = if play_resp.is_pointer_button_down_on() {
+                        0.39
+                    } else {
+                        0.44 + hover * 0.035
+                    };
                     ui.painter().circle_filled(
                         play_rect.center(),
-                        play_size * (0.44 + hover * 0.04),
-                        if play_resp.hovered() {
-                            palette.accent
-                        } else {
-                            palette.text_primary
-                        },
+                        play_size * 0.52,
+                        palette.accent_soft,
                     );
-                    let play_fg = if play_resp.hovered() {
-                        super::theme::ink(palette.accent)
-                    } else if palette.is_light {
-                        Color32::WHITE
-                    } else {
-                        Color32::from_rgb(15, 15, 15)
-                    };
+                    ui.painter()
+                        .circle_filled(play_rect.center(), play_size * radius, fill);
+                    let play_fg = super::theme::ink(fill);
                     let glyph_r =
                         Rect::from_center_size(play_rect.center(), Vec2::splat(play_size * 0.72));
                     if state.track_state == VideoState::Playing {
@@ -297,7 +296,7 @@ pub fn render_player_bar(
                         ui,
                         action_btn_size,
                         if shuffle_on {
-                            Color32::WHITE
+                            palette.accent
                         } else {
                             palette.text_secondary
                         },
@@ -316,7 +315,7 @@ pub fn render_player_bar(
                         .map(|q| q.repeat_mode)
                         .unwrap_or(RepeatMode::None);
                     let rep_color = match repeat_mode {
-                        RepeatMode::All | RepeatMode::One => Color32::WHITE,
+                        RepeatMode::All | RepeatMode::One => palette.accent,
                         _ => palette.text_secondary,
                     };
                     let rep_tip = match repeat_mode {
@@ -330,7 +329,11 @@ pub fn render_player_bar(
                         rep_color,
                         Color32::WHITE,
                         rep_tip,
-                        icons::draw_repeat,
+                        if repeat_mode == RepeatMode::One {
+                            icons::draw_repeat_one
+                        } else {
+                            icons::draw_repeat
+                        },
                     )
                     .clicked()
                     {

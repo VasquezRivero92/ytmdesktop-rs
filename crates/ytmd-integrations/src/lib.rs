@@ -124,3 +124,85 @@ impl IntegrationManager {
         }
     }
 }
+
+pub fn validate_http_url(url: &str) -> std::io::Result<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == ' ')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid URL characters",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Only http:// and https:// URLs are allowed",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn open_http_url(url: &str) -> std::io::Result<()> {
+    let validated = validate_http_url(url)?;
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let wide: Vec<u16> = OsStr::new(&validated)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as usize) <= 32 {
+            return Err(std::io::Error::other(format!(
+                "ShellExecuteW failed with code {}",
+                res.0 as usize
+            )));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(&validated).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&validated)
+            .spawn()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn validate_http_url_rejects_shell_and_non_http_schemes() {
+        assert!(validate_http_url("https://music.youtube.com/watch?v=123").is_ok());
+        assert!(validate_http_url("http://127.0.0.1:9863").is_ok());
+        assert!(validate_http_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https://example.com/\" & calc.exe").is_err());
+        assert!(validate_http_url("https://example.com/\ncalc").is_err());
+    }
+}

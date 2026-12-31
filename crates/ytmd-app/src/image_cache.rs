@@ -210,6 +210,7 @@ impl ImageCache {
                 };
                 if let Some(bytes) = bytes {
                     decoded = tokio::task::spawn_blocking(move || {
+                        validate_image_dimensions(&bytes)?;
                         let dyn_img = image::load_from_memory(&bytes).ok()?;
                         let resized = if dyn_img.width() > edge || dyn_img.height() > edge {
                             dyn_img.thumbnail(edge, edge)
@@ -245,6 +246,19 @@ impl ImageCache {
     }
 }
 
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+
+fn validate_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn cover_path(url: &str) -> std::path::PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -266,7 +280,10 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
 }
 fn prune(dir: &std::path::Path) {
     static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 32 != 0 {
+    if !COUNT
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .is_multiple_of(32)
+    {
         return;
     }
     let Ok(files) = dir.read_dir() else { return };
@@ -313,5 +330,29 @@ mod tests {
         cache.clear();
         assert!(tx.is_closed());
         assert_eq!(cache.usage(), (0, 0, 0));
+    }
+
+    #[test]
+    fn rejects_oversized_image_dimensions_before_decoding() {
+        // Minimal valid PNG header with 8192x8192 IHDR dimensions.
+        let mut oversized_png = Vec::from([
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, // PNG signature
+            0x00, 0x00, 0x00, 0x0D, // IHDR length = 13
+            b'I', b'H', b'D', b'R',
+        ]);
+        oversized_png.extend_from_slice(&8192u32.to_be_bytes());
+        oversized_png.extend_from_slice(&8192u32.to_be_bytes());
+        oversized_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(validate_image_dimensions(&oversized_png).is_none());
+
+        // Real 1x1 PNG encoded in memory.
+        let mut ok_png = Vec::new();
+        image::RgbImage::new(1, 1)
+            .write_to(
+                &mut std::io::Cursor::new(&mut ok_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert_eq!(validate_image_dimensions(&ok_png), Some((1, 1)));
     }
 }

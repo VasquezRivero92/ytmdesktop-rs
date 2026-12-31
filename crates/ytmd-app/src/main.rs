@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod config_saver;
 mod controller;
 mod history;
 mod image_cache;
@@ -65,11 +66,14 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let deep_link_video = parse_deep_link_video_id(&args);
 
-    let mut initial_config = AppConfig::load()?;
+    let load_outcome = AppConfig::load_with_recovery();
+    let mut initial_config = load_outcome.config;
     ytmd_integrations::vault::hydrate_config_secrets(&mut initial_config);
     #[cfg(windows)]
     if AppConfig::default_config_path().exists() {
-        ytmd_integrations::vault::save_config_with_vault(&initial_config)?;
+        if let Err(e) = ytmd_integrations::vault::save_config_with_vault(&initial_config) {
+            tracing::warn!(error = %e, "Failed initial vault config sync");
+        }
     }
     if initial_config.auth.oauth_client_id.trim().is_empty() {
         if let Ok(env_id) = std::env::var("YTMD_OAUTH_CLIENT_ID") {
@@ -84,6 +88,10 @@ fn main() -> Result<()> {
 
     let config = Arc::new(RwLock::new(initial_config.clone()));
     let store = PlayerStateStore::new(initial_config.state.volume, initial_config.state.muted);
+    if let Some(warning) = load_outcome.warning {
+        tracing::warn!("{warning}");
+        store.emit(ytmd_core::PlayerEvent::Error(warning));
+    }
     let innertube = InnerTubeClient::new_with_proxy(
         initial_config.auth.youtube_cookie.clone(),
         initial_config.network.proxy_url.as_deref(),
@@ -176,7 +184,9 @@ fn main() -> Result<()> {
             video_id: vid,
             playlist_id: None,
         });
-    } else if initial_config.playback.continue_where_you_left_off {
+    } else if initial_config.playback.continue_where_you_left_off
+        && !initial_config.private_listening
+    {
         if let Some(ref vid) = initial_config.state.last_video_id {
             info!(video_id = %vid, "Restoring last played track");
             let _ = cmd_tx.send(PlayerCommand::PlayVideo {
@@ -235,7 +245,7 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
     let mut final_cfg = final_config.blocking_write();
     let status = final_audio.status();
-    if status.has_track && !status.is_finished {
+    if !final_cfg.private_listening && status.has_track && !status.is_finished {
         final_cfg.state.last_position_secs = status.position_secs;
     }
     final_cfg.save()?;
