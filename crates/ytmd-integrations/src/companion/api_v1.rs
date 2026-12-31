@@ -1,0 +1,592 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot, RwLock};
+use tower_http::cors::{Any, CorsLayer};
+use ytmd_core::{
+    AppConfig, CompanionAuthToken, PendingAuthRequest, PlayerCommand, PlayerEvent, PlayerState,
+    PlayerStateStore, RepeatMode,
+};
+
+#[derive(Clone)]
+pub struct CompanionSharedState {
+    pub store: PlayerStateStore,
+    pub cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+    pub auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
+    pub config: Arc<RwLock<AppConfig>>,
+    pub temp_codes: Arc<RwLock<HashMap<String, TempAuthEntry>>>,
+}
+
+#[derive(Clone)]
+pub struct TempAuthEntry {
+    pub app_id: String,
+    pub app_name: String,
+    pub code: String,
+    pub expires_at: Instant,
+}
+
+pub fn transform_player_state(state: &PlayerState) -> Value {
+    json!({
+        "player": {
+            "trackState": state.track_state,
+            "videoProgress": state.video_progress,
+            "volume": state.volume,
+            "muted": state.muted,
+            "adPlaying": state.ad_playing,
+            "queue": state.queue.as_ref().map(|q| json!({
+                "autoplay": q.autoplay,
+                "items": q.items,
+                "automixItems": q.automix_items,
+                "isGenerating": q.is_generating,
+                "isInfinite": q.is_infinite,
+                "repeatMode": q.repeat_mode,
+                "selectedItemIndex": q.selected_item_index,
+                "shuffleEnabled": q.shuffle_enabled
+            }))
+        },
+        "video": state.video_details.as_ref().map(|v| json!({
+            "author": v.author,
+            "channelId": v.channel_id,
+            "title": v.title,
+            "album": v.album,
+            "albumId": v.album_id,
+            "likeStatus": v.like_status,
+            "thumbnails": v.thumbnails,
+            "durationSeconds": v.duration_seconds,
+            "id": v.id,
+            "isLive": v.is_live,
+            "videoType": v.video_type,
+            "metadataFilled": state.has_full_metadata
+        })),
+        "playlistId": state.playlist_id
+    })
+}
+
+pub fn build_router(shared: CompanionSharedState, cors_wildcard: bool) -> Router {
+    let cors = if cors_wildcard {
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any)
+    } else {
+        CorsLayer::new()
+    };
+
+    Router::new()
+        .route(
+            "/",
+            get(|| async { axum::response::Html(include_str!("remote.html")) }),
+        )
+        .route("/metadata", get(get_metadata))
+        .route("/api/v1/state", get(get_state))
+        .route("/api/v1/command", post(post_command))
+        .route("/api/v1/auth/requestcode", post(post_request_code))
+        .route("/api/v1/auth/request", post(post_request_token))
+        .route("/api/v1/realtime", get(ws_realtime))
+        .layer(cors)
+        .with_state(shared)
+}
+
+async fn get_metadata() -> Json<Value> {
+    Json(json!({ "apiVersions": ["v1"] }))
+}
+
+async fn check_auth(headers: &HeaderMap, config: &Arc<RwLock<AppConfig>>) -> bool {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.trim()
+                .strip_prefix("Bearer ")
+                .unwrap_or(s.trim())
+                .to_string()
+        })
+    else {
+        return false;
+    };
+    let cfg = config.read().await;
+    cfg.integrations
+        .companion_auth_tokens
+        .iter()
+        .any(|t| !t.token.is_empty() && t.token == token)
+}
+
+async fn get_state(State(shared): State<CompanionSharedState>, headers: HeaderMap) -> Response {
+    if !check_auth(&headers, &shared.config).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "UNAUTHORIZED" })),
+        )
+            .into_response();
+    }
+    let state = shared.store.get_state().await;
+    Json(transform_player_state(&state)).into_response()
+}
+
+#[derive(Deserialize)]
+struct CommandBody {
+    command: String,
+    data: Option<Value>,
+}
+
+async fn post_command(
+    State(shared): State<CompanionSharedState>,
+    headers: HeaderMap,
+    Json(body): Json<CommandBody>,
+) -> Response {
+    if !check_auth(&headers, &shared.config).await {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "UNAUTHORIZED" })),
+        )
+            .into_response();
+    }
+
+    let cmd = match body.command.as_str() {
+        "playPause" => Some(PlayerCommand::PlayPause),
+        "play" => Some(PlayerCommand::Play),
+        "pause" => Some(PlayerCommand::Pause),
+        "volumeUp" => Some(PlayerCommand::VolumeUp),
+        "volumeDown" => Some(PlayerCommand::VolumeDown),
+        "setVolume" => {
+            let vol = body.data.as_ref().and_then(|v| v.as_u64());
+            match vol {
+                Some(v) if v <= 100 => Some(PlayerCommand::SetVolume(v as u8)),
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_VOLUME" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "mute" => Some(PlayerCommand::Mute),
+        "unmute" => Some(PlayerCommand::Unmute),
+        "seekTo" => {
+            let pos = body.data.as_ref().and_then(|v| v.as_f64());
+            match pos {
+                Some(p) if p >= 0.0 => Some(PlayerCommand::SeekTo(p)),
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_POSITION" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "changeVideo" => {
+            let video_id = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("videoId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let playlist_id = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("playlistId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            match video_id {
+                Some(vid) => Some(PlayerCommand::PlayVideo {
+                    video_id: vid,
+                    playlist_id,
+                }),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_CHANGE_VIDEO_REQUEST" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "next" => Some(PlayerCommand::Next),
+        "previous" => Some(PlayerCommand::Previous),
+        "repeatMode" => {
+            let mode = body
+                .data
+                .as_ref()
+                .and_then(|v| v.as_i64())
+                .and_then(|n| RepeatMode::try_from(n as i32).ok());
+            match mode {
+                Some(m) => Some(PlayerCommand::SetRepeatMode(m)),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_REPEAT_MODE" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "shuffle" => Some(PlayerCommand::ToggleShuffle),
+        "playQueueIndex" => {
+            let idx = body.data.as_ref().and_then(|v| v.as_u64());
+            match idx {
+                Some(i) => Some(PlayerCommand::PlayQueueIndex(i as usize)),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_QUEUE_INDEX" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "toggleLike" => Some(PlayerCommand::ToggleLike),
+        "toggleDislike" => Some(PlayerCommand::ToggleDislike),
+        "queueAdd" => {
+            let video_id = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("videoId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let playlist_id = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("playlistId"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let index = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("index"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            Some(PlayerCommand::QueueAdd {
+                video_id,
+                playlist_id,
+                index,
+            })
+        }
+        "queueRemove" => {
+            let idx = body.data.as_ref().and_then(|v| v.as_u64());
+            match idx {
+                Some(i) => Some(PlayerCommand::QueueRemove(i as usize)),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_QUEUE_INDEX" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        "queueMove" => {
+            let from = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("fromIndex"))
+                .and_then(|v| v.as_u64());
+            let to = body
+                .data
+                .as_ref()
+                .and_then(|d| d.get("toIndex"))
+                .and_then(|v| v.as_u64());
+            match (from, to) {
+                (Some(f), Some(t)) => Some(PlayerCommand::QueueMove {
+                    from_index: f as usize,
+                    to_index: t as usize,
+                }),
+                _ => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "INVALID_QUEUE_INDEX" })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(c) = cmd {
+        let _ = shared.cmd_tx.send(c);
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "UNKNOWN_COMMAND" })),
+        )
+            .into_response()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestCodeBody {
+    app_id: String,
+    app_name: String,
+    #[allow(dead_code)]
+    app_version: String,
+}
+
+#[derive(Serialize)]
+struct RequestCodeResponse {
+    code: String,
+}
+
+async fn post_request_code(
+    State(shared): State<CompanionSharedState>,
+    Json(body): Json<RequestCodeBody>,
+) -> Response {
+    let enabled = shared
+        .config
+        .read()
+        .await
+        .integrations
+        .companion_server_auth_window_enabled;
+    if !enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "AUTHORIZATION_DISABLED" })),
+        )
+            .into_response();
+    }
+
+    let code = format!("{:04}", rand::thread_rng().gen_range(0..10000));
+    let entry = TempAuthEntry {
+        app_id: body.app_id.clone(),
+        app_name: body.app_name,
+        code: code.clone(),
+        expires_at: Instant::now() + Duration::from_secs(30),
+    };
+    shared.temp_codes.write().await.insert(body.app_id, entry);
+
+    Json(RequestCodeResponse { code }).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RequestTokenBody {
+    app_id: String,
+    code: String,
+}
+
+async fn post_request_token(
+    State(shared): State<CompanionSharedState>,
+    Json(body): Json<RequestTokenBody>,
+) -> Response {
+    let enabled = shared
+        .config
+        .read()
+        .await
+        .integrations
+        .companion_server_auth_window_enabled;
+    if !enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "AUTHORIZATION_DISABLED" })),
+        )
+            .into_response();
+    }
+
+    let entry = shared.temp_codes.write().await.remove(&body.app_id);
+    let Some(entry) = entry else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "AUTHORIZATION_INVALID" })),
+        )
+            .into_response();
+    };
+    if entry.code != body.code || Instant::now() > entry.expires_at {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "AUTHORIZATION_INVALID" })),
+        )
+            .into_response();
+    }
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let req = PendingAuthRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        app_id: entry.app_id.clone(),
+        app_name: entry.app_name.clone(),
+        code: body.code,
+        respond_to: resp_tx,
+    };
+
+    if shared.auth_prompt_tx.send(req).is_err() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": "AUTHORIZATION_UNAVAILABLE" })),
+        )
+            .into_response();
+    }
+
+    let approved = tokio::time::timeout(Duration::from_secs(30), resp_rx)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or(false);
+
+    if !approved {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "AUTHORIZATION_DENIED" })),
+        )
+            .into_response();
+    }
+
+    let token = uuid::Uuid::new_v4().to_string().replace('-', "");
+    {
+        let mut cfg = shared.config.write().await;
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: uuid::Uuid::new_v4().to_string(),
+                app_id: entry.app_id,
+                app_name: entry.app_name,
+                token: token.clone(),
+            });
+        if let Err(e) = crate::vault::save_config_with_vault(&cfg) {
+            cfg.integrations.companion_auth_tokens.pop();
+            tracing::error!(%e,"Cannot save authorization");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+
+    Json(json!({ "token": token })).into_response()
+}
+
+async fn ws_realtime(
+    ws: WebSocketUpgrade,
+    State(shared): State<CompanionSharedState>,
+    headers: HeaderMap,
+) -> Response {
+    if !check_auth(&headers, &shared.config).await {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| handle_ws(socket, shared, headers))
+}
+
+async fn handle_ws(mut socket: WebSocket, shared: CompanionSharedState, headers: HeaderMap) {
+    let initial = shared.store.get_state().await;
+    let init_payload = json!({
+        "event": "state-update",
+        "data": transform_player_state(&initial)
+    });
+    if socket
+        .send(Message::Text(init_payload.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut rx = shared.store.subscribe();
+    while let Ok(ev) = rx.recv().await {
+        if let PlayerEvent::StateChanged(state) = ev {
+            if !check_auth(&headers, &shared.config).await {
+                break;
+            }
+            let payload = json!({
+                "event": "state-update",
+                "data": transform_player_state(&state)
+            });
+            if socket
+                .send(Message::Text(payload.to_string().into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn metadata_and_auth_check() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let mut cfg = AppConfig::default();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: "1".into(),
+                app_id: "app".into(),
+                app_name: "Test".into(),
+                token: "secret-tok".into(),
+            });
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let app = build_router(shared, true);
+        let home = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(home.status(), StatusCode::OK);
+        assert!(home.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metadata")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let authed = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/state")
+                    .header("Authorization", "secret-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(authed.status(), StatusCode::OK);
+    }
+}

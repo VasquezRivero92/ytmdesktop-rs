@@ -1,0 +1,17 @@
+[package]
+name = "ytmd-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+ui-tests=[]
+
+[dependencies]
+ytmd-core = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+rodio = { version = "0.20", default-features = false }
+symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3", "ogg", "vorbis", "flac", "pcm", "wav", "mkv"] }
+crossbeam-channel = "0.5"

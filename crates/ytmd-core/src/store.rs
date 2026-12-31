@@ -1,0 +1,525 @@
+use crate::commands::PlayerEvent;
+use crate::models::{
+    LikeStatus, PlayerQueueItem, PlayerState, RepeatMode, VideoDetails, VideoState,
+};
+use rand::seq::SliceRandom;
+use std::sync::Arc;
+use tokio::sync::{broadcast, RwLock};
+
+pub fn volume_to_amplitude(volume_0_100: u8, ratio_volume: bool) -> f32 {
+    let clamped = volume_0_100.min(100) as f32 / 100.0;
+    if clamped <= 0.0 {
+        return 0.0;
+    }
+    if ratio_volume {
+        // Perceptual exponential/logarithmic curve so low volumes are granular
+        clamped.powf(2.2)
+    } else {
+        clamped
+    }
+}
+
+#[derive(Clone)]
+pub struct PlayerStateStore {
+    state: Arc<RwLock<PlayerState>>,
+    tx: broadcast::Sender<PlayerEvent>,
+}
+
+impl PlayerStateStore {
+    pub fn new(initial_volume: u8, initial_muted: bool) -> Self {
+        let (tx, _) = broadcast::channel(128);
+        let state = PlayerState {
+            volume: initial_volume.min(100),
+            muted: initial_muted,
+            ..Default::default()
+        };
+        Self {
+            state: Arc::new(RwLock::new(state)),
+            tx,
+        }
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<PlayerEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn emit(&self, event: PlayerEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub async fn get_state(&self) -> PlayerState {
+        self.state.read().await.clone()
+    }
+
+    pub async fn near_end(&self, position: f64, lead: f64) -> bool {
+        let state = self.state.read().await;
+        state.video_details.as_ref().is_some_and(|v| {
+            v.duration_seconds > 20 && !v.is_live && v.duration_seconds as f64 - position <= lead
+        })
+    }
+
+    pub async fn track_state(&self) -> VideoState {
+        self.state.read().await.track_state
+    }
+
+    pub async fn update<F>(&self, f: F) -> PlayerState
+    where
+        F: FnOnce(&mut PlayerState),
+    {
+        let snapshot = {
+            let mut guard = self.state.write().await;
+            f(&mut guard);
+            guard.clone()
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot.clone()));
+        snapshot
+    }
+
+    pub async fn set_track(
+        &self,
+        details: VideoDetails,
+        playlist_id: Option<String>,
+    ) -> PlayerState {
+        let details_clone = details.clone();
+        let snapshot = self
+            .update(|s| {
+                s.video_details = Some(details);
+                s.playlist_id = playlist_id;
+                s.video_progress = 0.0;
+                s.has_full_metadata = true;
+                s.track_state = VideoState::Buffering;
+            })
+            .await;
+        let _ = self.tx.send(PlayerEvent::NewPlayback(details_clone));
+        snapshot
+    }
+
+    pub async fn set_track_state(&self, track_state: VideoState) -> PlayerState {
+        self.update(|s| {
+            s.track_state = track_state;
+        })
+        .await
+    }
+
+    pub async fn set_audio_quality(&self, quality: Option<String>) -> PlayerState {
+        self.update(|s| {
+            s.audio_quality = quality;
+        })
+        .await
+    }
+
+    pub async fn set_progress(&self, progress: f64) {
+        let snapshot = {
+            let mut guard = self.state.write().await;
+            if (guard.video_progress - progress).abs() < 0.2 {
+                return;
+            }
+            guard.video_progress = progress;
+            guard.clone()
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
+    }
+
+    pub async fn set_volume(&self, volume: u8) -> PlayerState {
+        let clamped = volume.min(100);
+        self.update(|s| {
+            s.volume = clamped;
+        })
+        .await
+    }
+
+    pub async fn set_muted(&self, muted: bool) -> PlayerState {
+        self.update(|s| {
+            s.muted = muted;
+        })
+        .await
+    }
+
+    pub async fn set_like_status(&self, like_status: LikeStatus) -> PlayerState {
+        self.update(|s| {
+            if let Some(details) = s.video_details.as_mut() {
+                details.like_status = like_status;
+            }
+        })
+        .await
+    }
+
+    pub async fn set_queue_items(
+        &self,
+        items: Vec<PlayerQueueItem>,
+        selected_index: usize,
+    ) -> PlayerState {
+        self.update(|s| {
+            let mut queue = s.queue.take().map(Arc::unwrap_or_clone).unwrap_or_default();
+            queue.items = items;
+            queue.original_positions.clear();
+            queue.shuffle_enabled = false;
+            queue.selected_item_index = selected_index.min(queue.items.len().saturating_sub(1));
+            for (idx, item) in queue.items.iter_mut().enumerate() {
+                item.selected = idx == queue.selected_item_index;
+            }
+            s.queue = Some(Arc::new(queue));
+        })
+        .await
+    }
+
+    pub async fn add_to_queue(&self, item: PlayerQueueItem, index: usize) -> PlayerState {
+        self.update(|s| {
+            let queue = Arc::make_mut(s.queue.get_or_insert_with(Default::default));
+            let insert_idx = index.min(queue.items.len());
+            if queue.shuffle_enabled {
+                queue.original_positions.push(queue.items.len());
+                queue.original_positions[insert_idx..].rotate_right(1);
+            }
+            queue.items.insert(insert_idx, item);
+
+            if insert_idx <= queue.selected_item_index && queue.items.len() > 1 {
+                queue.selected_item_index += 1;
+            }
+            for (i, it) in queue.items.iter_mut().enumerate() {
+                it.selected = i == queue.selected_item_index;
+            }
+        })
+        .await
+    }
+
+    pub async fn remove_from_queue(&self, index: usize) -> PlayerState {
+        self.update(|s| {
+            if let Some(queue) = s.queue.as_mut().map(Arc::make_mut) {
+                if index < queue.items.len() {
+                    queue.items.remove(index);
+                    if index < queue.original_positions.len() {
+                        let removed = queue.original_positions.remove(index);
+                        for pos in &mut queue.original_positions {
+                            if *pos > removed {
+                                *pos -= 1;
+                            }
+                        }
+                    }
+                    if index < queue.selected_item_index {
+                        queue.selected_item_index -= 1;
+                    }
+                    if queue.selected_item_index >= queue.items.len() && !queue.items.is_empty() {
+                        queue.selected_item_index = queue.items.len() - 1;
+                    }
+                    for (idx, item) in queue.items.iter_mut().enumerate() {
+                        item.selected = idx == queue.selected_item_index;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    pub async fn move_in_queue(&self, from_index: usize, to_index: usize) -> PlayerState {
+        self.update(|s| {
+            if let Some(queue) = s.queue.as_mut().map(Arc::make_mut) {
+                if from_index < queue.items.len()
+                    && to_index < queue.items.len()
+                    && from_index != to_index
+                {
+                    if queue.original_positions.len() == queue.items.len() {
+                        let pos = queue.original_positions.remove(from_index);
+                        queue.original_positions.insert(to_index, pos);
+                    }
+                    let item = queue.items.remove(from_index);
+                    queue.items.insert(to_index, item);
+                    if queue.selected_item_index == from_index {
+                        queue.selected_item_index = to_index;
+                    } else if from_index < queue.selected_item_index
+                        && to_index >= queue.selected_item_index
+                    {
+                        queue.selected_item_index -= 1;
+                    } else if from_index > queue.selected_item_index
+                        && to_index <= queue.selected_item_index
+                    {
+                        queue.selected_item_index += 1;
+                    }
+                    for (idx, it) in queue.items.iter_mut().enumerate() {
+                        it.selected = idx == queue.selected_item_index;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    pub async fn set_repeat_mode(&self, mode: RepeatMode) -> PlayerState {
+        self.update(|s| {
+            let queue = Arc::make_mut(s.queue.get_or_insert_with(Default::default));
+            queue.repeat_mode = mode;
+        })
+        .await
+    }
+
+    pub async fn cycle_repeat_mode(&self) -> PlayerState {
+        self.update(|s| {
+            let queue = Arc::make_mut(s.queue.get_or_insert_with(Default::default));
+            queue.repeat_mode = match queue.repeat_mode {
+                RepeatMode::None | RepeatMode::Unknown => RepeatMode::All,
+                RepeatMode::All => RepeatMode::One,
+                RepeatMode::One => RepeatMode::None,
+            };
+        })
+        .await
+    }
+
+    pub async fn toggle_shuffle(&self) -> PlayerState {
+        self.update(|s| {
+            let queue = Arc::make_mut(s.queue.get_or_insert_with(Default::default));
+            queue.shuffle_enabled = !queue.shuffle_enabled;
+            let mut pairs: Vec<_> = queue.items.drain(..).enumerate().collect();
+            if queue.shuffle_enabled {
+                if !pairs.is_empty() {
+                    let idx = queue.selected_item_index.min(pairs.len() - 1);
+                    pairs.swap(0, idx);
+                    pairs[1..].shuffle(&mut rand::thread_rng());
+                }
+                queue.original_positions = pairs.iter().map(|p| p.0).collect();
+            } else if queue.original_positions.len() == pairs.len() {
+                pairs.sort_by_key(|p| queue.original_positions[p.0]);
+                queue.original_positions.clear();
+            }
+            queue.selected_item_index = pairs
+                .iter()
+                .position(|p| p.0 == queue.selected_item_index)
+                .unwrap_or(0);
+            queue.items = pairs
+                .into_iter()
+                .enumerate()
+                .map(|(i, (_, mut item))| {
+                    item.selected = i == queue.selected_item_index;
+                    item
+                })
+                .collect();
+        })
+        .await
+    }
+
+    pub async fn next_index(&self, manual: bool) -> Option<usize> {
+        let guard = self.state.read().await;
+        let queue = guard.queue.as_ref()?;
+        if queue.items.is_empty() {
+            return None;
+        }
+        if !manual && queue.repeat_mode == RepeatMode::One {
+            return Some(queue.selected_item_index);
+        }
+        let next = queue.selected_item_index + 1;
+        if next < queue.items.len() {
+            Some(next)
+        } else if queue.repeat_mode == RepeatMode::All {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    pub async fn prev_index(&self) -> Option<usize> {
+        let guard = self.state.read().await;
+        let queue = guard.queue.as_ref()?;
+        if queue.items.is_empty() {
+            return None;
+        }
+        if queue.selected_item_index > 0 {
+            Some(queue.selected_item_index - 1)
+        } else if queue.repeat_mode == RepeatMode::All {
+            Some(queue.items.len() - 1)
+        } else {
+            Some(0)
+        }
+    }
+
+    pub async fn select_queue_index(&self, index: usize) -> Option<PlayerQueueItem> {
+        let mut selected: Option<PlayerQueueItem> = None;
+        self.update(|s| {
+            if let Some(queue) = s.queue.as_mut().map(Arc::make_mut) {
+                if index < queue.items.len() {
+                    queue.selected_item_index = index;
+                    for (idx, item) in queue.items.iter_mut().enumerate() {
+                        item.selected = idx == index;
+                    }
+                    selected = Some(queue.items[index].clone());
+                }
+            }
+        })
+        .await;
+        selected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{Thumbnail, VideoType};
+
+    fn make_item(id: &str) -> PlayerQueueItem {
+        PlayerQueueItem {
+            thumbnails: vec![Thumbnail {
+                url: format!("https://example.com/{id}.jpg"),
+                width: 120,
+                height: 120,
+            }],
+            title: format!("Track {id}"),
+            author: "Artist".into(),
+            duration: "3:00".into(),
+            duration_seconds: 180,
+            selected: false,
+            video_id: id.into(),
+            album: None,
+            album_id: None,
+            channel_id: None,
+            counterparts: None,
+        }
+    }
+
+    #[test]
+    fn volume_curve_behaves_correctly() {
+        assert_eq!(volume_to_amplitude(0, true), 0.0);
+        assert_eq!(volume_to_amplitude(100, true), 1.0);
+        assert!(volume_to_amplitude(50, true) < volume_to_amplitude(50, false));
+        assert!((volume_to_amplitude(50, false) - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.integrations.discord_presence_enabled = true;
+        cfg.state.volume = 42;
+        cfg.save_to_path(&path).unwrap();
+
+        let loaded = crate::config::AppConfig::load_from_path(&path).unwrap();
+        assert!(loaded.integrations.discord_presence_enabled);
+        assert_eq!(loaded.state.volume, 42);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disk_config_excludes_secrets() {
+        let mut cfg = crate::AppConfig::default();
+        cfg.auth.youtube_cookie = Some("private-marker".into());
+        cfg.auth.oauth_refresh_token = Some("private-marker".into());
+        cfg.lastfm.api_secret = "private-marker".into();
+        cfg.listenbrainz.user_token = "private-marker".into();
+        assert!(!serde_json::to_string(&cfg)
+            .unwrap()
+            .contains("private-marker"));
+    }
+    #[tokio::test]
+    async fn shuffle_restores_duplicates_and_keeps_selection() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_queue_items(vec![make_item("x"), make_item("a"), make_item("x")], 2)
+            .await;
+        store.toggle_shuffle().await;
+        store.add_to_queue(make_item("new"), 0).await;
+        store.move_in_queue(1, 2).await;
+        let q = store.toggle_shuffle().await.queue.unwrap();
+        assert_eq!(q.selected_item_index, 2);
+        assert_eq!(
+            q.items
+                .iter()
+                .map(|t| t.video_id.as_str())
+                .collect::<Vec<_>>(),
+            ["x", "a", "x", "new"]
+        );
+    }
+    #[test]
+    fn device_profiles_survive_reopen() {
+        let mut cfg = crate::AppConfig::default();
+        cfg.equalizer.bands_db[0] = 2.;
+        cfg.switch_device(Some("Headphones".into()));
+        cfg.equalizer.bands_db[0] = -4.;
+        cfg.switch_device(None);
+        assert_eq!(cfg.equalizer.bands_db[0], 2.);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        cfg.save_to_path(&path).unwrap();
+        cfg.save_to_path(&path).unwrap();
+        let mut cfg = crate::AppConfig::load_from_path(&path).unwrap();
+        cfg.switch_device(Some("Headphones".into()));
+        assert_eq!(cfg.equalizer.bands_db[0], -4.);
+    }
+    #[tokio::test]
+    async fn queue_navigation_and_repeat() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_queue_items(vec![make_item("a"), make_item("b"), make_item("c")], 0)
+            .await;
+
+        assert_eq!(store.next_index(false).await, Some(1));
+        store.select_queue_index(2).await;
+        assert_eq!(store.next_index(false).await, None);
+
+        store.set_repeat_mode(RepeatMode::All).await;
+        assert_eq!(store.next_index(false).await, Some(0));
+
+        store.set_repeat_mode(RepeatMode::One).await;
+        assert_eq!(store.next_index(false).await, Some(2));
+        assert_eq!(store.next_index(true).await, None);
+
+        let selected = store.select_queue_index(1).await.unwrap();
+        assert_eq!(selected.video_id, "b");
+        let st = store.get_state().await;
+        let q = st.queue.unwrap();
+        assert_eq!(q.selected_item_index, 1);
+        assert!(q.items[1].selected);
+        assert!(!q.items[0].selected);
+    }
+
+    #[tokio::test]
+    async fn video_state_serializes_as_integer() {
+        let details = VideoDetails {
+            album: Some("Album".into()),
+            album_id: None,
+            author: "Artist".into(),
+            channel_id: "UC123".into(),
+            duration_seconds: 200,
+            thumbnails: vec![],
+            title: "Song".into(),
+            id: "vid1".into(),
+            like_status: LikeStatus::Like,
+            video_type: VideoType::MusicAudio,
+            is_live: false,
+        };
+        let json = serde_json::to_value(&details).unwrap();
+        assert_eq!(json["likeStatus"], 2);
+        assert_eq!(json["videoType"], 0);
+    }
+
+    #[tokio::test]
+    async fn progress_shares_queue_and_edits_preserve_old_snapshots() {
+        let store = PlayerStateStore::new(80, false);
+        let previous = store
+            .set_queue_items(vec![make_item("a"); 1000], 0)
+            .await
+            .queue
+            .unwrap();
+        store.set_progress(10.).await;
+        let current = store.get_state().await.queue.unwrap();
+        assert!(std::sync::Arc::ptr_eq(&previous, &current));
+        let updated = store.remove_from_queue(5).await.queue.unwrap();
+        assert_eq!(previous.items.len(), 1000);
+        assert_eq!(updated.items.len(), 999);
+        assert!(!std::sync::Arc::ptr_eq(&previous, &updated));
+    }
+    #[tokio::test]
+    async fn set_progress_emits_on_250ms_ticks() {
+        let store = PlayerStateStore::new(80, false);
+        let mut rx = store.subscribe();
+
+        for pos in [0.25, 0.50, 0.75, 1.00] {
+            store.set_progress(pos).await;
+        }
+
+        let mut emitted = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let PlayerEvent::StateChanged(st) = ev {
+                emitted.push(st.video_progress);
+            }
+        }
+        assert_eq!(emitted, vec![0.25, 0.50, 0.75, 1.00]);
+    }
+}

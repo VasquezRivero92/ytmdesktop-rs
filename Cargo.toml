@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ytmd-core",
+    "crates/ytmd-innertube",
+    "crates/ytmd-audio",
+    "crates/ytmd-integrations",
+    "crates/ytmd-app",
+]
+exclude = ["installer"]
+
+[workspace.package]
+version = "4.0.1"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["ytmdesktop contributors"]
+description = "100% Native Rust Desktop App for YouTube Music (No WebView)"
+
+[workspace.dependencies]
+tokio = { version = "1.43", features = ["full"] }
+serde = { version = "1.0", features = ["derive","rc"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.12", features = ["v4", "serde"] }
+rand = "0.8"
+url = "2.5"
+directories = "6.0"
+
+ytmd-core = { path = "crates/ytmd-core" }
+ytmd-innertube = { path = "crates/ytmd-innertube" }
+ytmd-audio = { path = "crates/ytmd-audio" }
+ytmd-integrations = { path = "crates/ytmd-integrations" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

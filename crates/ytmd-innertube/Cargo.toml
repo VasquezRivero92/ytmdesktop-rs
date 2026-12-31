@@ -1,0 +1,24 @@
+[package]
+name = "ytmd-innertube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ytmd-core = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true }
+chrono = { workspace = true }
+rand = { workspace = true }
+url = { workspace = true }
+sha1 = "0.10"
+sha2 = "0.10"
+base64 = "0.22"
+hex = "0.4"
+tokio-tungstenite = "0.29"
+futures-util = "0.3"

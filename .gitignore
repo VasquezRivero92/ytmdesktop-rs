@@ -1,0 +1,13 @@
+# Rust
+/target
+/dist
+/installer/target
+**/*.rs.bk
+*.pdb
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

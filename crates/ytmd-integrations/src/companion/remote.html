@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#121215">
+<title>Control remoto · YouTube Music Desktop</title>
+<style>
+*{box-sizing:border-box}body{color:#fafafa;background:radial-gradient(ellipse at top,#441827,transparent 65%),#121215;font:17px system-ui;min-height:100dvh;margin:0;padding:8vh 7vw}
+main{max-width:420px;margin:auto}small{letter-spacing:.16em;font-size:11px;font-weight:700}h1{margin:12vh 0 0;line-height:1.1;overflow-wrap:anywhere}
+p{color:#cdc7ce}button{border:0;border-radius:40px;background:#39363c;color:white;padding:16px;font:bold 15px system-ui;touch-action:manipulation}
+.primary{background:#ff3159;color:white}nav{display:flex;justify-content:space-between;gap:6px;margin:40px 0}input{width:100%;accent-color:#ff3159;margin:18px 0}output{display:block;color:#ffbeca;margin:20px 0}
+body{padding:5vh 5vw}h1{margin-top:6vh;font-size:clamp(24px,8vw,36px)}nav{margin:16px 0;flex-wrap:wrap}nav button{flex:auto;padding:13px 8px;font-size:14px}button[aria-pressed=true],.current{background:#652339;color:#ffe1e9}button:disabled{opacity:.5}
+.line{display:flex;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums;font-size:14px}
+#queue{max-height:38vh;overflow:auto;margin:12px 0 20px}#queue button{display:block;width:100%;margin:4px 0;border-radius:12px;text-align:left;overflow-wrap:anywhere}#queue button:not(.current){background:#25242a}#disconnect{background:transparent;color:#ffc3d1}output:empty{display:none}
+</style>
+<main><small>YOUTUBE MUSIC   /   REMOTO</small>
+<h1 id="title">Conecta tu PC</h1><p id="artist">Autoriza este dispositivo desde la aplicación de escritorio.</p>
+<button id="pair" class="primary">Vincular dispositivo</button><output id="msg" aria-live="polite"></output>
+<section id="deck" hidden><div class="line"><span id="elapsed"></span><span id="duration"></span></div><input id="seek" type="range" aria-label="Posición"><nav>
+<button data-c="previous">Anterior</button><button data-c="playPause" class="primary" id="play">Pausa</button><button data-c="next">Siguiente</button></nav>
+<nav><button id="mute">Silenciar</button><button id="shuffle" data-c="shuffle">Aleatorio</button><button id="repeat">Repetir</button></nav>
+<label>Volumen · <span id="level"></span><input id="vol" type="range" min="0" max="100"></label>
+<div class="line"><strong id="count">Cola</strong><button id="back">‹</button><button id="forward">›</button></div>
+<div id="queue"></div><button id="disconnect">Desconectar</button></section></main>
+<script>
+const el=id=>document.getElementById(id);
+let token=sessionStorage.getItem('remote'), busy=false;
+async function api(path,data){
+ const headers={'Content-Type':'application/json'};
+ if(token)headers.Authorization='Bearer '+token;
+ const r=await fetch('/api/v1/'+path,{method:data?'POST':'GET',headers,body:JSON.stringify(data),cache:'no-store'});
+ if(!r.ok){if(r.status===401)reset();throw Error('Revisa la conexión y la autorización en el PC.')}
+ return r.status===204?null:r.json()
+}
+let page=-1, rows=[], selected=-1, lastList='', muted=false, repeat=0;
+const clock=seconds=>{const n=Math.floor(Math.max(0,Number(seconds)||0));return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')};
+function renderQueue(){
+ const size=12;
+ page=Math.max(0,Math.min(page,Math.ceil(rows.length/size)-1));
+ const start=page*size, slice=rows.slice(start,start+size);
+ el('count').textContent=rows.length?'Cola · '+(start+1)+'–'+(start+slice.length)+' / '+rows.length:'Cola vacía';
+ el('back').disabled=!page;el('forward').disabled=start+size>=rows.length;
+ const key=JSON.stringify([start,selected,slice.map(t=>[t.title,t.author,t.videoId])]);
+ if(lastList===key)return;
+ lastList=key;
+ el('queue').replaceChildren(...slice.map((track,i)=>{
+    const b=document.createElement('button'), index=start+i;
+    b.textContent=(index===selected?'▶ ':index+1+'. ')+track.title+' · '+track.author;
+    if(index===selected)b.className='current';
+    b.onclick=()=>cmd('playQueueIndex',index);
+    return b;
+ }));
+}
+el('back').setAttribute('aria-label','Página anterior');
+el('forward').setAttribute('aria-label','Página siguiente');
+el('back').onclick=()=>{page--;renderQueue();el('queue').scrollTop=0};
+el('forward').onclick=()=>{page++;renderQueue();el('queue').scrollTop=0};
+function reset(){page=-1;selected=-1;rows=[];lastList='';el('queue').replaceChildren();el('msg').textContent='';sessionStorage.removeItem('remote');token=null;el('deck').hidden=true;el('pair').hidden=false;el('title').textContent='Conecta tu PC';el('artist').textContent='';}
+function fail(err){el('msg').textContent=err.message}
+async function sync(){
+ if(!token||busy||document.hidden)return;
+ busy=true;
+ try{
+ const current=token;
+ const {video,player}=await api('state');if(token!==current)return;
+ const q=player.queue;
+ rows=q?.items||[];
+ if(page<0||selected!==q?.selectedItemIndex){selected=q?.selectedItemIndex??-1;page=Math.floor(selected/12)}
+ renderQueue();
+ muted=!!player.muted;repeat=[1,2].includes(q?.repeatMode)?q.repeatMode:0;
+ el('shuffle').setAttribute('aria-pressed',String(!!q?.shuffleEnabled));
+ el('mute').textContent=muted?'Activar sonido':'Silenciar';
+ el('repeat').textContent=['Repetir: no','Repetir: todo','Repetir: una'][repeat];
+ el('level').textContent=player.volume+'%';
+ el('elapsed').textContent=clock(player.videoProgress);
+ el('duration').textContent=video?.durationSeconds?clock(video.durationSeconds):'—';
+ el('seek').disabled=!video?.durationSeconds;
+ el('pair').hidden=true;el('deck').hidden=false;el('msg').textContent='';
+ el('title').textContent=video?.title||'En espera';el('artist').textContent=video?.author||'';
+ el('play').textContent=player.trackState===1?'Pausa':'Reproducir';
+ if(!el('vol').matches(':active'))el('vol').value=player.volume;
+ if(!el('seek').matches(':active')){el('seek').max=video?.durationSeconds||1;el('seek').value=player.videoProgress}
+ }catch(e){fail(e)}finally{busy=false}
+}
+el('pair').onclick=async()=>{
+ el('pair').disabled=true;
+ try{
+ const appId='mobile-'+Date.now();
+ const {code}=await api('auth/requestcode',{appId,appName:'Control móvil',appVersion:'1.0'});
+ el('msg').textContent='Comprueba el código '+code+' en tu PC';
+ token=(await api('auth/request',{appId,code})).token;
+ sessionStorage.setItem('remote',token);await sync();
+ }catch(e){fail(e)}finally{el('pair').disabled=false}
+};
+const cmd=(command,data)=>api('command',{command,data}).then(()=>setTimeout(sync,300)).catch(fail);
+document.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>cmd(b.dataset.c));
+el('seek').onchange=e=>cmd('seekTo',+e.target.value);
+el('vol').onchange=e=>cmd('setVolume',+e.target.value);
+el('mute').onclick=()=>cmd(muted?'unmute':'mute');
+el('repeat').onclick=()=>cmd('repeatMode',(repeat+1)%3);
+el('disconnect').onclick=reset;sync();setInterval(sync,2000);
+</script></html>
