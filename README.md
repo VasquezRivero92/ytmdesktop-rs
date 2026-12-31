@@ -13,14 +13,14 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — **sin E
 
 Descarga la última versión desde [GitHub Releases](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest):
 
-- **`YoutubeMusicDesktop-Setup-4.0.5.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
-- **`ytmdesktop-4.0.5.exe`** — Ejecutable portable (sin instalación).
-- **`SHA256-4.0.5.txt`** — Sumas de verificación SHA-256 de los binarios.
+- **`YoutubeMusicDesktop-Setup-4.0.6.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
+- **`ytmdesktop-4.0.6.exe`** — Ejecutable portable (sin instalación).
+- **`SHA256-4.0.6.txt`** — Sumas de verificación SHA-256 de los binarios.
 
 Para verificar la integridad en PowerShell:
 
 ```powershell
-Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.5.exe -Algorithm SHA256
+Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.6.exe -Algorithm SHA256
 ```
 
 ---
@@ -38,6 +38,9 @@ Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.5.exe -Algorithm SHA256
 ---
 
 ## Novedades de la serie 4.0
+
+### Versión 4.0.6
+- **Tamaño mínimo de ventana normal (`800×600`):** la ventana principal no puede redimensionarse ni restaurarse por debajo de `800×600` (incluyendo al salir del modo miniplayer), sin alterar el tamaño del modo miniplayer.
 
 ### Versión 4.0.5
 - **Controles de ventana en la esquina superior izquierda:** los botones de **Cerrar**, **Restaurar/Maximizar** y **Minimizar** se ubican en la esquina superior izquierda con el área de arrastre y la barra superior (normal y compacta) correctamente desplazadas a su derecha.

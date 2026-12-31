@@ -201,7 +201,7 @@ fn main() -> Result<()> {
         .with_transparent(true)
         .with_title("Youtube Music Desktop")
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([340.0, 190.0]);
+        .with_min_inner_size([800.0, 600.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }

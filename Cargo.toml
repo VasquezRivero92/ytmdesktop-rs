@@ -10,7 +10,7 @@ members = [
 exclude = ["installer"]
 
 [workspace.package]
-version = "4.0.5"
+version = "4.0.6"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["ytmdesktop contributors"]

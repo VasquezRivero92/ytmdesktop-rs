@@ -872,6 +872,8 @@ impl YtmdApp {
         self.pending_miniplayer_reposition = false;
         self.pending_miniplayer_resize_attempts = 0;
         self.pending_clamp_to_work_area = 0;
+        let min_normal = egui::vec2(800.0, 600.0);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_normal));
 
         #[cfg(windows)]
         {
@@ -888,7 +890,10 @@ impl YtmdApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::Normal,
             ));
-            let restore = self.saved_normal_size.unwrap_or(egui::vec2(1180.0, 760.0));
+            let restore = self
+                .saved_normal_size
+                .unwrap_or(egui::vec2(1180.0, 760.0))
+                .max(min_normal);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(restore));
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1220,6 +1225,22 @@ impl YtmdApp {
                     self.exit_miniplayer(ctx);
                 }
             } else {
+                // Enforce 800x600 minimum size for the normal window (never affects miniplayer)
+                let (is_max, is_min) = ctx.input(|i| {
+                    let vp = i.viewport();
+                    (vp.maximized.unwrap_or(false), vp.minimized.unwrap_or(false))
+                });
+                if !self.fullscreen && !is_max && !is_min {
+                    let cur = ctx.screen_rect().size();
+                    if cur.x > 0.0 && cur.y > 0.0 && (cur.x < 799.5 || cur.y < 599.5) {
+                        let clamped = egui::vec2(cur.x.max(800.0), cur.y.max(600.0));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(egui::vec2(
+                            800.0, 600.0,
+                        )));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(clamped));
+                    }
+                }
+
                 // F11 Fullscreen toggle
                 if ctx.input(|i| i.key_pressed(egui::Key::F11)) {
                     self.fullscreen = !self.fullscreen;
