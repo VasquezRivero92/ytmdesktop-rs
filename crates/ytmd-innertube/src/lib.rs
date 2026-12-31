@@ -863,43 +863,80 @@ impl InnerTubeClient {
     }
 
     async fn probe_video_stream(&self, url: &str, user_agent: &str) -> bool {
+        // Probe past the ~1MB mark (just like audio) so YouTube streams that
+        // return 200 at byte 0 but 403 on seek/mid-stream are rejected early.
         let resp = self
             .http
             .get(url)
             .header(USER_AGENT, user_agent)
+            .header("Range", "bytes=1500000-1500511")
+            .timeout(std::time::Duration::from_secs(6))
             .send()
             .await;
         match resp {
-            Ok(r) => r.status().is_success(),
+            Ok(r) => {
+                let status = r.status();
+                status == reqwest::StatusCode::OK
+                    || status == reqwest::StatusCode::PARTIAL_CONTENT
+                    || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            }
             Err(_) => false,
         }
     }
 
     pub async fn resolve_video_stream(&self, video_id: &str) -> Result<(String, String)> {
         let mut fallback: Option<(String, String)> = None;
-        for kind in [
-            InnerTubeClientKind::VisionOs,
-            InnerTubeClientKind::AndroidVr,
-            InnerTubeClientKind::Android,
-            InnerTubeClientKind::Ios,
-        ] {
+        let signed_in = self.has_auth().await;
+        let mut attempts: Vec<(InnerTubeClientKind, bool)> = Vec::new();
+        if signed_in {
+            attempts.push((InnerTubeClientKind::VisionOs, true));
+            attempts.push((InnerTubeClientKind::Android, true));
+            attempts.push((InnerTubeClientKind::Ios, true));
+        }
+        attempts.extend([
+            (InnerTubeClientKind::VisionOs, false),
+            (InnerTubeClientKind::AndroidVr, false),
+            (InnerTubeClientKind::Android, false),
+            (InnerTubeClientKind::Ios, false),
+        ]);
+
+        for (kind, use_auth) in attempts {
             let body = json!({
                 "videoId": video_id,
                 "contentCheckOk": true,
                 "racyCheckOk": true
             });
-            if let Ok(resp) = self
-                .post_innertube(YT_INNERTUBE_BASE, "player", kind, body)
+            let Ok(mut resp) = self
+                .post_innertube_with_auth(YT_INNERTUBE_BASE, "player", kind, body.clone(), use_auth)
                 .await
-            {
-                let ua = kind.user_agent().to_string();
-                for url in pick_video_stream_candidates(&resp) {
-                    if fallback.is_none() {
-                        fallback = Some((url.clone(), ua.clone()));
+            else {
+                continue;
+            };
+            let mut candidates = pick_video_stream_candidates(&resp);
+            if candidates.is_empty() && kind == InnerTubeClientKind::VisionOs && !use_auth {
+                let status = resp
+                    .get("playabilityStatus")
+                    .and_then(|p| p.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if status == "UNPLAYABLE" || status == "LOGIN_REQUIRED" {
+                    let _ = self.get_visitor_data(true).await;
+                    if let Ok(retry_resp) = self
+                        .post_innertube_with_auth(YT_INNERTUBE_BASE, "player", kind, body, false)
+                        .await
+                    {
+                        resp = retry_resp;
+                        candidates = pick_video_stream_candidates(&resp);
                     }
-                    if self.probe_video_stream(&url, &ua).await {
-                        return Ok((url, ua));
-                    }
+                }
+            }
+            let ua = kind.user_agent().to_string();
+            for url in candidates {
+                if fallback.is_none() {
+                    fallback = Some((url.clone(), ua.clone()));
+                }
+                if self.probe_video_stream(&url, &ua).await {
+                    return Ok((url, ua));
                 }
             }
         }

@@ -880,7 +880,9 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
         .get("adaptiveFormats")
         .and_then(|f| f.as_array())
     {
-        let mut adaptive: Vec<(&Value, bool, i64)> = Vec::new();
+        // Prefer MP4/AVC <=720p first for fast decoding, then other MP4/WebM <=1080p
+        // so videos that only expose 1080p or VP9/AV1 still play smoothly in FFmpeg.
+        let mut adaptive: Vec<(String, u8, i64)> = Vec::new();
         for f in formats {
             let Some(url) = f.get("url").and_then(|u| u.as_str()) else {
                 continue;
@@ -889,27 +891,40 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
                 continue;
             }
             let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
-            if !mime.starts_with("video/mp4") {
+            if !mime.starts_with("video/") {
                 continue;
             }
             let height = f.get("height").and_then(|h| h.as_i64()).unwrap_or(0);
-            if height <= 0 || height > 720 {
+            if height <= 0 || height > 1080 {
                 continue;
             }
-            let is_avc = mime.contains("avc1");
+            let tier: u8 =
+                if mime.starts_with("video/mp4") && mime.contains("avc1") && height <= 720 {
+                    0
+                } else if mime.starts_with("video/mp4") && height <= 720 {
+                    1
+                } else if mime.starts_with("video/mp4") && mime.contains("avc1") {
+                    2
+                } else if mime.starts_with("video/webm") && height <= 720 {
+                    3
+                } else if mime.starts_with("video/mp4") {
+                    4
+                } else {
+                    5
+                };
             let dist_from_720 = (720 - height).abs();
-            adaptive.push((f, is_avc, dist_from_720));
+            adaptive.push((url.to_string(), tier, dist_from_720));
         }
-        adaptive.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
-        if let Some((best, _, _)) = adaptive.into_iter().next() {
-            if let Some(u) = best.get("url").and_then(|u| u.as_str()) {
-                out.push(u.to_string());
+        adaptive.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+        for (u, _, _) in adaptive.into_iter().take(4) {
+            if !out.iter().any(|existing| existing == &u) {
+                out.push(u);
             }
         }
     }
 
     if let Some(formats) = streaming_data.get("formats").and_then(|f| f.as_array()) {
-        let mut muxed: Vec<(&Value, bool, bool, u64)> = Vec::new();
+        let mut muxed: Vec<(String, bool, bool, u64)> = Vec::new();
         for f in formats {
             let Some(url) = f.get("url").and_then(|u| u.as_str()) else {
                 continue;
@@ -919,7 +934,7 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
             }
             let mime = f.get("mimeType").and_then(|m| m.as_str()).unwrap_or("");
             let itag = f.get("itag").and_then(|i| i.as_u64()).unwrap_or(0);
-            if !mime.contains("video/mp4") && itag != 18 {
+            if !mime.contains("video/") && itag != 18 {
                 continue;
             }
             let is_itag_18 = itag == 18;
@@ -928,18 +943,16 @@ pub fn pick_video_stream_candidates(root: &Value) -> Vec<String> {
                 .get("bitrate")
                 .and_then(|b| b.as_u64())
                 .unwrap_or(u64::MAX);
-            muxed.push((f, is_itag_18, has_mp4a, bitrate));
+            muxed.push((url.to_string(), is_itag_18, has_mp4a, bitrate));
         }
         muxed.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| a.3.cmp(&b.3))
         });
-        if let Some((best, _, _, _)) = muxed.into_iter().next() {
-            if let Some(u) = best.get("url").and_then(|u| u.as_str()) {
-                if !out.iter().any(|existing| existing == u) {
-                    out.push(u.to_string());
-                }
+        for (u, _, _, _) in muxed.into_iter().take(2) {
+            if !out.iter().any(|existing| existing == &u) {
+                out.push(u);
             }
         }
     }
