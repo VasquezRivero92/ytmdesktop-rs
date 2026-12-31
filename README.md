@@ -4,120 +4,122 @@
 
 # YouTube Music Desktop
 
-**Tu música favorita en escritorio: rápida, ligera, personalizable y 100% nativa.**  
-*Disfruta YouTube Music con calidad de estudio, sin la pesadez de un navegador web.*
+**Your favorite music on desktop: fast, lightweight, customizable, and 100% native.**  
+*Enjoy YouTube Music with studio-grade audio, without the overhead of a web browser.*
 
-[![Descargar última versión](https://img.shields.io/github/v/release/VasquezRivero92/ytmdesktop-rs?label=Descargar%20Windows&style=for-the-badge&color=e53935)](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest)
-[![Licencia GPL-3.0](https://img.shields.io/badge/Licencia-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+🌐 **English** · [Español](README.es.md)
 
-[📥 Descargar](#-descarga-e-instalación) · [✨ Funciones](#-todo-lo-que-puedes-hacer) · [🎨 Personalización](#-personalización-total) · [📱 Mando Móvil](#-controla-tu-música-desde-el-celular) · [🔗 Integraciones](#-conectada-con-tus-apps-favoritas) · [⌨️ Atajos](#-atajos-rápidos)
+[![Download Latest Release](https://img.shields.io/github/v/release/VasquezRivero92/ytmdesktop-rs?label=Download%20Windows&style=for-the-badge&color=e53935)](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest)
+[![GPL-3.0 License](https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge)](LICENSE)
+
+[📥 Download](#-download-and-install) · [✨ Features](#-everything-you-can-do) · [🎨 Customization](#-make-it-yours) · [📱 Mobile Remote](#-control-your-music-from-your-phone) · [🔗 Integrations](#-connected-to-your-favorite-apps) · [⌨️ Shortcuts](#-quick-shortcuts)
 
 </div>
 
 ---
 
-## 💡 ¿Por qué usar YouTube Music Desktop?
+## 💡 Why YouTube Music Desktop?
 
-La mayoría de las aplicaciones de música para escritorio abren un navegador web oculto en segundo plano, consumiendo cientos de megabytes de memoria RAM y batería. **YouTube Music Desktop está construida de forma 100% nativa**:
+Most desktop music apps run a hidden web browser in the background, eating up hundreds of megabytes of RAM and battery. **YouTube Music Desktop is built 100% natively**:
 
-- ⚡ **Rápida y ultraligera:** Arranca al instante y consume una fracción de los recursos de una app web. Al minimizarla, libera memoria automáticamente mientras tu música sigue sonando.
-- 🎧 **Audio de nivel profesional:** Ecualizador de 10 bandas por dispositivo, mezcla inteligente por ritmo, reproducción sin pausas y soporte para videos musicales en HD.
-- 🎨 **Hecha a tu estilo:** 6 temas prediseñados, colores que reaccionan a la portada de tu canción, efectos de transparencia de Windows 11, modo inmersivo y miniplayer flotante.
-- 🔒 **Privada desde el diseño:** Tus estadísticas de escucha viven solo en tu computadora y tus sesiones se protegen con la seguridad nativa de Windows.
-
----
-
-## ✨ Todo lo que puedes hacer
-
-### 🎵 Reproducción de Audio y Video
-- **Música y videoclips en un clic:** Escucha en modo solo audio o abre el video musical (hasta 1080p) en cualquier momento y vuelve a solo audio sin interrupciones.
-- **Escucha sin conexión:** Descarga tus canciones favoritas directamente en tu PC y elige la carpeta donde quieres guardarlas.
-- **Ecualizador de 10 bandas con memoria por dispositivo:** Incluye 9 perfiles listos (*Flat, Bass Boost, Vocal, Rock, Pop, Electronic, Jazz, Acoustic, Late Night*). Además, recuerda automáticamente un ajuste distinto para cada dispositivo de salida (por ejemplo, uno para tus audífonos y otro para tus altavoces).
-- **Mezcla inteligente por tempo (Smart Mix):** Analiza el ritmo de la canción que está terminando para hacer una transición suave hacia la siguiente en 4, 8 o 16 pulsos, o utiliza el fundido manual (*crossfade*).
-- **Escucha sin cortes ni distracciones:**
-  - Reproducción sin pausas (*gapless*) con precarga automática de la siguiente canción.
-  - **SponsorBlock integrado:** Salta automáticamente intros largas, silencios o segmentos no musicales.
-  - Opción para **saltar silencios**, **normalizar volumen** y **ocultar contenido explícito**.
-- **Herramientas de reproducción avanzadas:** Control de velocidad, **repetición en bucle A-B** para practicar o repetir tu parte favorita, barra de progreso con **forma de onda interactiva** y **temporizador de apagado** con atenuación suave de 30 segundos.
-- **Continúa donde lo dejaste:** Al cerrar y volver a abrir la app, recupera tu última canción, el segundo exacto y tu cola de reproducción.
-
-### 🎤 Letras sincronizadas y Modos de Vista
-- **Letras en tiempo real:** Sigue cada verso sincronizado al ritmo de la canción, con ajuste fino de sincronización individual si alguna pista lo necesita.
-- **Modo Inmersivo (`F10`):** Una vista limpia a pantalla completa centrada en la portada, los controles y la letra, ideal para concentrarte o ambientar tu espacio.
-- **Miniplayer flotante:** Mantén el control de tu música en una ventana compacta siempre a mano mientras trabajas, estudias o juegas.
-- **Paleta de comandos (`Ctrl+K`):** Busca canciones, salta a secciones de la app o abre tu historial y favoritos sin soltar el teclado.
-
-### 📊 Tu Biblioteca y "Mi Resumen"
-- **Todo tu YouTube Music sincronizado:** Explora **Inicio**, **Explorar**, **Búsqueda**, **Biblioteca**, tus **Playlists** y tus canciones con **Me gusta**.
-- **Estadísticas personales en *Historial → Mi resumen*:** Descubre cuántos minutos escuchaste en los últimos **7, 30, 90 días** o en todo tu historial, con comparativas frente al período anterior.
-- **Reproducir mi Top:** Inicia con un clic una sesión con tus 10 canciones más escuchadas.
-- **Control sobre tu privacidad:** Activa el modo de **sesión privada**, pausa el registro local, exporta tu resumen o borra tu historial cuando quieras.
+- ⚡ **Fast & ultralight:** Launches instantly and uses a fraction of the resources of a web-based app. When minimized, it automatically frees up memory while your music keeps playing.
+- 🎧 **Studio-grade audio:** 10-band equalizer with per-device memory, smart tempo-based mixing, gapless playback, and HD music video support.
+- 🎨 **Designed around your style:** 6 built-in themes, dynamic colors extracted from album art, Windows 11 transparency effects, immersive mode, and a floating miniplayer.
+- 🔒 **Private by design:** Your listening stats stay on your PC, and your sessions are protected using Windows' native credential security.
 
 ---
 
-## 🎨 Personalización total
+## ✨ Everything You Can Do
 
-Adapta el reproductor a tu escritorio y a tu estado de ánimo:
+### 🎵 Audio & Video Playback
+- **Music and music videos in one click:** Listen in audio-only mode or open the music video (up to 1080p) anytime, then switch back to audio-only seamlessly.
+- **Offline listening:** Download your favorite tracks directly to your PC and choose your preferred downloads folder.
+- **10-band equalizer with per-device profiles:** Includes 9 ready-to-use presets (*Flat, Bass Boost, Vocal, Rock, Pop, Electronic, Jazz, Acoustic, Late Night*). It also remembers a separate EQ profile for each output device (e.g., one for your headphones and another for your speakers).
+- **Smart Mix by tempo:** Estimates the beat of the ending track to smoothly blend into the next song over 4, 8, or 16 beats—or use manual crossfade.
+- **Uninterrupted listening:**
+  - **Gapless playback** with automatic background preloading of the next track.
+  - **Built-in SponsorBlock:** Automatically skips long intros, non-music segments, or sponsor reads.
+  - Options to **skip silence**, **normalize volume**, and **hide explicit content**.
+- **Advanced playback tools:** Playback speed control, **A-B loop repeat** to replay your favorite section, an **interactive waveform** progress bar, and a **sleep timer** with a gentle 30-second fade-out.
+- **Pick up right where you left off:** Reopening the app restores your last song, exact timestamp, and playback queue.
 
-- **6 temas incluidos:** *Editorial Noir*, *Crimson Studio*, *Nordic Slate*, *Warm Paper (Claro)*, *AMOLED Pitch* y *Synth Dusk*.
-- **Colores dinámicos de portada:** Deja que la interfaz cambie de color automáticamente según el álbum que estás escuchando, o elige tu propio color de acento.
-- **Acabado nativo de Windows 11:** Transparencia **Mica / Acrílico**, fondo ambiental animado, visualizador de audio en tiempo real y barra lateral colapsable.
-- **Comodidad visual:** Escala de interfaz ajustable, tipografía alternativa y opción para reducir animaciones.
-- **Bilingüe:** Disponible completamente en **Español** e **Inglés**.
+### 🎤 Synchronized Lyrics & View Modes
+- **Real-time lyrics:** Follow every line synced to the music, with per-song timing offset adjustment whenever a track needs fine-tuning.
+- **Immersive Mode (`F10`):** A clean, distraction-free fullscreen view focused on album artwork, controls, and live lyrics.
+- **Floating Miniplayer:** Keep a compact player always within reach while you work, study, or game.
+- **Command Palette (`Ctrl+K`):** Search songs, jump to any section, or open your history and favorites without lifting your hands from the keyboard.
 
----
-
-## 📱 Controla tu música desde el celular
-
-Convierte cualquier teléfono en un **mando a distancia** para tu PC, **sin instalar ninguna app** en el celular:
-
-1. En tu PC, activa el **Mando móvil (Companion)** y el acceso en red local desde **Configuración → Integraciones**.
-2. Conecta tu celular al mismo Wi-Fi y abre en el navegador la dirección que te indica la app (por ejemplo `http://TU_IP:9863/`).
-3. Pulsa **Vincular dispositivo**, confirma el código que aparece en tu pantalla y ¡listo!
-
-Desde tu celular podrás pausar, cambiar de canción, controlar el volumen, silenciar, activar aleatorio o repetición y elegir cualquier canción de tu cola de reproducción. Cuando quieras retirar el acceso, solo pulsa **Revocar** desde tu PC.
-
-> **Consejo:** Usa el mando móvil únicamente en redes Wi-Fi de confianza (como tu casa o estudio).
-
----
-
-## 🔗 Conectada con tus apps favoritas
-
-- **Discord Rich Presence:** Muestra en tu estado de Discord exactamente lo que estás escuchando junto con la **portada real de la canción**. Se limpia automáticamente al pausar y se reconecta sola si abres Discord después.
-- **Last.fm y ListenBrainz:** Envía tus escuchas automáticamente (*scrobbling*) con el porcentaje de reproducción que prefieras.
-- **Integración total con Windows:**
-  - Compatible con las **teclas multimedia** de tu teclado y el panel multimedia de Windows.
-  - Minimizado a la **bandeja del sistema** y opción de **iniciar con Windows**.
-  - **Notificaciones nativas** al cambiar de canción.
-  - Opción de **mantener la pantalla encendida** durante la reproducción.
+### 📊 Your Library & "My Recap"
+- **Your full YouTube Music world:** Access **Home**, **Explore**, **Search**, **Library**, **Playlists**, and **Liked Songs**.
+- **Personal stats in *History → My Recap*:** See how many minutes you listened over the last **7, 30, 90 days**, or **All time**, compared against the previous period.
+- **Play My Top:** One click starts a session with your 10 most-played songs.
+- **Full privacy control:** Turn on **Private Listening**, pause local tracking, export your recap to JSON, or clear your history anytime.
 
 ---
 
-## ⌨️ Atajos rápidos
+## 🎨 Make It Yours
 
-| Atajo | Acción |
+Tailor the player to match your desktop and mood:
+
+- **6 built-in themes:** *Editorial Noir*, *Crimson Studio*, *Nordic Slate*, *Warm Paper (Light)*, *AMOLED Pitch*, and *Synth Dusk*.
+- **Dynamic cover colors:** Let the interface automatically adapt to the colors of the current album art, or pick your own custom accent color.
+- **Native Windows 11 look:** **Mica / Acrylic** translucency, animated ambient backdrops, real-time audio visualizer, and a collapsible sidebar.
+- **Visual comfort:** Adjustable UI scaling, alternate typography, and a reduced-motion option.
+- **Bilingual:** Available in **English** and **Spanish**.
+
+---
+
+## 📱 Control Your Music From Your Phone
+
+Turn any phone into a **wireless remote** for your PC—**no mobile app installation required**:
+
+1. On your PC, enable the **Mobile Remote (Companion)** and LAN access under **Settings → Integrations**.
+2. Connect your phone to the same Wi-Fi network and open the address shown in the app (e.g., `http://YOUR_PC_IP:9863/`) in your phone's browser.
+3. Tap **Pair device**, confirm the code shown on your PC screen, and you're all set!
+
+Play, pause, skip tracks, adjust volume, mute, toggle shuffle or repeat, and browse your entire queue from the couch. You can revoke paired devices anytime right from the desktop app.
+
+> **Tip:** Only use the mobile remote on trusted Wi-Fi networks (such as home or studio).
+
+---
+
+## 🔗 Connected to Your Favorite Apps
+
+- **Discord Rich Presence:** Displays what you're listening to on your Discord profile along with the **real album artwork**. Automatically clears when paused and reconnects if you open Discord later.
+- **Last.fm & ListenBrainz:** Automatic scrobbling with a customizable completion percentage.
+- **Deep Windows integration:**
+  - Works with keyboard **media keys** and Windows system media controls.
+  - Minimize to **system tray** and optional **launch on Windows startup**.
+  - **Native desktop notifications** on song change.
+  - Option to **keep the screen awake** during playback.
+
+---
+
+## ⌨️ Quick Shortcuts
+
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + K` | Abrir la **Paleta de comandos** (buscar, navegar, historial y favoritos) |
-| `F10` | Activar / salir del **Modo Inmersivo** |
-| `Esc` | Volver a la vista anterior |
-| `Ctrl + Shift + P` | Abrir el **Monitor de rendimiento** (CPU y memoria en vivo) |
+| `Ctrl + K` | Open the **Command Palette** (search, navigate, history & favorites) |
+| `F10` | Toggle **Immersive Mode** |
+| `Esc` | Go back to the previous view |
+| `Ctrl + Shift + P` | Open the **Performance Monitor** (live CPU & memory usage) |
 
-Además, en **Configuración → Atajos** puedes configurar **atajos globales** que funcionan incluso cuando la app está minimizada (reproducir/pausar, siguiente, anterior, subir/bajar volumen, silenciar, Me gusta, No me gusta, aleatorio y repetición).
+You can also set up **global hotkeys** in **Settings → Shortcuts** that work even when the app is minimized (play/pause, next, previous, volume up/down, mute, thumbs up/down, shuffle, and repeat).
 
 ---
 
-## 📥 Descarga e instalación
+## 📥 Download and Install
 
-1. Ve a la página de [**GitHub Releases**](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest) y descarga **`YoutubeMusicDesktop-Setup-4.0.9.exe`**.
-2. Ejecuta el instalador en Windows y sigue los pasos en pantalla.
-3. Inicia sesión con tu cuenta de YouTube Music y ¡disfruta!
+1. Go to [**GitHub Releases**](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest) and download **`YoutubeMusicDesktop-Setup-4.0.9.exe`**.
+2. Run the Windows installer and follow the on-screen steps.
+3. Sign in with your YouTube Music account and enjoy!
 
-**Actualizaciones sin complicaciones:** La aplicación comprueba automáticamente si hay nuevas versiones verificadas (también puedes hacerlo manualmente en **Configuración → Acerca de → Buscar actualizaciones**).
+**Effortless updates:** The app automatically checks for verified new releases (or you can check manually under **Settings → About → Check for updates**).
 
 <details>
-<summary>🔍 Verificación opcional de integridad (SHA-256)</summary>
+<summary>🔍 Optional integrity verification (SHA-256)</summary>
 
-Si deseas comprobar la autenticidad del instalador descargado junto al archivo `SHA256-4.0.9.txt`, ejecuta en PowerShell:
+To verify the downloaded installer against `SHA256-4.0.9.txt` in PowerShell:
 
 ```powershell
 Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.9.exe -Algorithm SHA256
@@ -127,67 +129,67 @@ Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.9.exe -Algorithm SHA256
 
 ---
 
-## 🔒 Privacidad y seguridad
+## 🔒 Privacy & Security
 
-- **Tus credenciales protegidas:** En Windows, tus sesiones y claves (YouTube, Last.fm, ListenBrainz y Mando móvil) se almacenan de forma segura en el **Administrador de credenciales de Windows**.
-- **Tus datos son tuyos:** Tu historial de escucha y preferencias se guardan localmente en tu equipo.
-- **Actualizaciones verificadas:** Cada actualización oficial se comprueba criptográficamente antes de ofrecerse.
+- **Protected credentials:** On Windows, your sessions and tokens (YouTube, Last.fm, ListenBrainz, and Companion) are stored securely in **Windows Credential Manager**.
+- **Your data stays local:** Listening history and preferences are saved only on your machine.
+- **Signed updates:** Every official update is cryptographically verified before being offered.
 
 ---
 
-## 🆕 Novedades recientes
+## 🆕 What's New
 
-- **v4.0.9:** Mejoras en **Discord Rich Presence** — ahora muestra siempre la portada real de la canción, evita bloqueos al cambiar rápido de pistas, limpia tu estado al pausar y se reconecta automáticamente.
-- **v4.0.5 – v4.0.8:** Barra superior pulida, controles de ventana ajustados y tamaño mínimo de ventana garantizado (`800×600`) sin afectar al miniplayer.
-- **v4.0.4:** Reproducción de video más estable, con soporte hasta 1080p y mejores avisos en caso de error de red.
-- **v4.0.0 – v4.0.2:** Nueva **mezcla automática por tempo**, **mando web móvil** renovado con cola completa y sistema de **actualizaciones automáticas firmadas**.
+- **v4.0.9:** Improved **Discord Rich Presence** — always displays real song artwork, prevents update stalls when skipping rapidly, clears your status on pause, and reconnects automatically.
+- **v4.0.5 – v4.0.8:** Polished top bar layout, refined window controls, and enforced minimum window size (`800×600`) without affecting the miniplayer.
+- **v4.0.4:** More reliable music video playback with 1080p support and clearer network error feedback.
+- **v4.0.0 – v4.0.2:** New **Smart Mix by tempo**, upgraded **mobile web remote** with full queue browsing, and **signed automatic updates**.
 
 <details>
-<summary>📜 Ver historial de versiones anteriores (3.4.0 – 3.1.0)</summary>
+<summary>📜 View earlier releases (3.4.0 – 3.1.0)</summary>
 
-- **3.4.0:** Nuevo panel **Historial → Mi resumen** (7, 30, 90 días y Todo), botón **Reproducir mi top**, exportación a JSON y accesos rápidos personalizables en Inicio.
-- **3.3.0:** Nuevo diseño adaptable, previsualización de temas, alternancia rápida entre letras y siguientes canciones, y modo inmersivo (`F10`).
-- **3.2.0:** Monitor de rendimiento integrado (`Ctrl+Shift+P`), listas ultrarrápidas, liberación automática de memoria al minimizar y precarga de la siguiente pista.
-- **3.1.0:** Ecualizador persistente por dispositivo, paleta de comandos (`Ctrl+K`), temporizador con atenuación de 30 s, forma de onda interactiva y transparencia Mica/Acrílico.
+- **3.4.0:** New **History → My Recap** dashboard (7, 30, 90 days & All time), **Play My Top** button, JSON export, and customizable Home shortcuts.
+- **3.3.0:** Responsive layout, theme previews, quick toggle between lyrics and upcoming tracks, and Immersive Mode (`F10`).
+- **3.2.0:** Built-in Performance Monitor (`Ctrl+Shift+P`), ultra-fast virtualized lists, automatic memory release when minimized, and next-track preloading.
+- **3.1.0:** Per-device persistent equalizer, Command Palette (`Ctrl+K`), sleep timer with 30-second fade-out, interactive waveform, and Mica/Acrylic transparency.
 
 </details>
 
 ---
 
 <details>
-<summary>🛠️ Información para desarrolladores (arquitectura, compilación y pruebas)</summary>
+<summary>🛠️ For Developers (architecture, building & testing)</summary>
 
-### Arquitectura del Workspace (Rust)
-- [`crates/ytmd-core`](crates/ytmd-core) — Modelos de dominio, configuración persistente, i18n, comandos/eventos y `PlayerStateStore`.
-- [`crates/ytmd-innertube`](crates/ytmd-innertube) — Cliente nativo InnerTube (búsqueda, biblioteca, letras, descargas offline, SponsorBlock y resolución directa de streams con respaldo opcional en `yt-dlp`).
-- [`crates/ytmd-audio`](crates/ytmd-audio) — Motor de audio nativo (`rodio` + `symphonia`), streaming por rangos HTTP, DSP/ecualizador y `seek`.
-- [`crates/ytmd-integrations`](crates/ytmd-integrations) — Companion Server (`axum` + WebSocket + mDNS en puerto `9863`), controles multimedia del SO (`souvlaki`), Discord RPC, Last.fm, ListenBrainz, bandeja del sistema, atajos globales, notificaciones y bóveda de credenciales.
-- [`crates/ytmd-app`](crates/ytmd-app) — Interfaz gráfica acelerada por GPU (`egui` / `eframe`), historial SQLite, reproductor de video, monitor de rendimiento y actualizaciones firmadas Ed25519.
-- [`installer`](installer) — Instalador nativo para Windows (`installer/build-installer.ps1`).
+### Workspace Architecture (Rust)
+- [`crates/ytmd-core`](crates/ytmd-core) — Domain models, persistent config, i18n, commands/events, and `PlayerStateStore`.
+- [`crates/ytmd-innertube`](crates/ytmd-innertube) — Native InnerTube API client (search, library, lyrics, offline downloads, SponsorBlock, and direct stream resolution with optional `yt-dlp` fallback).
+- [`crates/ytmd-audio`](crates/ytmd-audio) — Native Rust audio engine (`rodio` + `symphonia`), HTTP range streaming, DSP/equalizer, and seeking.
+- [`crates/ytmd-integrations`](crates/ytmd-integrations) — Companion Server (`axum` + WebSocket + mDNS on port `9863`), OS media controls (`souvlaki`), Discord RPC, Last.fm, ListenBrainz, system tray, global hotkeys, notifications, and credential vault.
+- [`crates/ytmd-app`](crates/ytmd-app) — GPU-accelerated native UI (`egui` / `eframe`), SQLite history, video player, performance monitor, and Ed25519-signed updates.
+- [`installer`](installer) — Native Windows installer and packaging script (`installer/build-installer.ps1`).
 
-### Requisitos
-- Toolchain de Rust (`rustc` / `cargo`)
-- *(Opcional)* `yt-dlp` en el `PATH` como respaldo de resolución de streams.
-- *(Opcional)* Node.js para pruebas del mando móvil.
+### Requirements
+- Rust toolchain (`rustc` / `cargo`)
+- *(Optional)* `yt-dlp` on `PATH` as a fallback for stream resolution.
+- *(Optional)* Node.js for mobile remote tests.
 
-### Comandos principales
+### Build, Package & Test
 ```powershell
-# Ejecutar en modo desarrollo
+# Run in development mode
 cargo run -p ytmd-app
 
-# Compilar binario optimizado
+# Build optimized binary
 cargo build --release --locked -p ytmd-app
 
-# Generar instalador, portable y SHA-256 en dist/
+# Build Windows installer, portable binary & SHA-256 in dist/
 ./installer/build-installer.ps1
 
-# Ejecutar pruebas
+# Run full test suite
 cargo test --workspace --locked
 node tests/remote.mjs
 ```
 
-### Publicación de releases firmados
-Actualiza la versión en `Cargo.toml` e `installer/Cargo.toml`, sube los cambios a `main` y ejecuta:
+### Publishing Signed Releases
+Bump the version in `Cargo.toml` and `installer/Cargo.toml`, push to `main`, and run:
 ```powershell
 ./tools/publish-release.ps1
 ```
@@ -198,6 +200,6 @@ Actualiza la versión en `Cargo.toml` e `installer/Cargo.toml`, sube los cambios
 
 <div align="center">
 
-Distribuido bajo licencia [**GPL-3.0**](LICENSE).
+Licensed under [**GPL-3.0**](LICENSE).
 
 </div>
