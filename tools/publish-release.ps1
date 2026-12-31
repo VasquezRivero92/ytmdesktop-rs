@@ -61,9 +61,8 @@ try {
     }
 
     $setupExe = Join-Path $root "dist\YoutubeMusicDesktop-Setup-$version.exe"
-    $portableExe = Join-Path $root "dist\ytmdesktop-$version.exe"
     $shaFile = Join-Path $root "dist\SHA256-$version.txt"
-    $shaContent = (Get-Content -LiteralPath $shaFile -Raw).Trim()
+    $shaContent = (Get-Content -LiteralPath $shaFile | Where-Object { $_ -match "YoutubeMusicDesktop-Setup-" }) -join "`n"
 
     if ([string]::IsNullOrWhiteSpace($Notes)) {
         $Notes = @"
@@ -73,8 +72,7 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — sin Ele
 
 ### Descargas incluidas
 - **``YoutubeMusicDesktop-Setup-$version.exe``** — Instalador nativo para Windows (con canal de actualizaciones firmadas activo).
-- **``ytmdesktop-$version.exe``** — Ejecutable portable.
-- **``SHA256-$version.txt``** — Sumas de verificación SHA-256.
+- **``SHA256-$version.txt``** — Suma de verificación SHA-256.
 - **``release.json``** — Manifiesto firmado Ed25519 para el actualizador integrado.
 
 ### Verificación SHA-256
@@ -92,11 +90,9 @@ $shaContent
         --draft
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    foreach ($bin in @($setupExe, $portableExe)) {
-        Write-Host "Subiendo $(Split-Path -Leaf $bin)..." -ForegroundColor Cyan
-        gh release upload $tag $bin --repo $Repo --clobber
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    }
+    Write-Host "Subiendo $(Split-Path -Leaf $setupExe)..." -ForegroundColor Cyan
+    gh release upload $tag $setupExe --repo $Repo --clobber
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "Publicando Release $tag como Latest..." -ForegroundColor Cyan
     gh release edit $tag --repo $Repo --draft=false --latest

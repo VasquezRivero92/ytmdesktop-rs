@@ -14,8 +14,7 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — **sin E
 Descarga la última versión desde [GitHub Releases](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest):
 
 - **`YoutubeMusicDesktop-Setup-4.0.6.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
-- **`ytmdesktop-4.0.6.exe`** — Ejecutable portable (sin instalación).
-- **`SHA256-4.0.6.txt`** — Sumas de verificación SHA-256 de los binarios.
+- **`SHA256-4.0.6.txt`** — Suma de verificación SHA-256.
 
 Para verificar la integridad en PowerShell:
 
