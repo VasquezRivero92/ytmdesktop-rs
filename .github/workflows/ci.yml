@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, "v5.*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -47,3 +48,18 @@ jobs:
           cargo build --release --locked -p ytmd-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path installer/Cargo.toml
+
+  linux-auxiliary:
+    name: Auxiliary Core & InnerTube Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run ytmd-core and ytmd-innertube tests
+        run: cargo test -p ytmd-core -p ytmd-innertube --locked

@@ -2,14 +2,7 @@ name: Security Audit
 
 on:
   push:
-    branches: [main, master]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "installer/Cargo.toml"
-      - "installer/Cargo.lock"
-      - "deny.toml"
-      - ".github/workflows/security.yml"
+    branches: [main, master, "v5.*"]
   pull_request:
     paths:
       - "Cargo.toml"
@@ -39,15 +32,18 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run cargo-audit (workspace & installer)
-        uses: rustsec/audit-check@v2.0.0
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit,cargo-deny
 
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo-audit (workspace & installer lockfiles)
+        run: |
+          cargo audit --file Cargo.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo audit --file installer/Cargo.lock
 
-      - name: Run cargo-deny check
+      - name: Run cargo-deny check (workspace & installer)
         run: |
           cargo deny check advisories licenses bans sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
