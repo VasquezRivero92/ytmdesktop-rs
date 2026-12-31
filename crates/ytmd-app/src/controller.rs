@@ -872,12 +872,15 @@ pub async fn run_controller(
 
                 // Promote gapless transitions before checking audio_st.is_finished to avoid double-Next.
                 let mut promoted_gapless = false;
+                let current_audio_gen = audio.status().generation;
                 while let Some(ev) = audio.take_gapless_transition() {
-                    if let Some(next_idx) = store.next_index(false).await {
-                        if let Some(item) = store.select_queue_index(next_idx).await {
-                            if item.video_id == ev.video_id {
-                                let playlist_id = store.get_state().await.playlist_id;
-                                let details = VideoDetails {
+                    if ev.generation != current_audio_gen {
+                        continue;
+                    }
+                    if let Some((_next_idx, item, playlist_id)) =
+                        store.try_promote_gapless_next(&ev.video_id).await
+                    {
+                        let details = VideoDetails {
                                     id: item.video_id.clone(),
                                     title: item.title.clone(),
                                     author: item.author.clone(),
@@ -936,8 +939,6 @@ pub async fn run_controller(
                                         crossfade_secs <= 0.05 && !smart_mix_cfg,
                                     );
                                 }
-                            }
-                        }
                     }
                 }
                 if promoted_gapless {
@@ -1628,6 +1629,8 @@ fn spawn_next_prefetch_and_gapless(
     allow_gapless_stage: bool,
 ) {
     tokio::spawn(async move {
+        let initial_queue_rev = store.queue_revision();
+        let initial_audio_gen = audio.status().generation;
         let Some(next_idx) = store.next_index(false).await else {
             return;
         };
@@ -1659,8 +1662,15 @@ fn spawn_next_prefetch_and_gapless(
             if let Some(path) = offline_path {
                 let state = store.get_state().await;
                 if state.track_state != VideoState::Unknown
+                    && store.queue_revision() == initial_queue_rev
+                    && audio.status().generation == initial_audio_gen
                     && store.next_index(false).await == Some(next_idx)
                     && state.video_details.is_some_and(|v| v.id == current_id)
+                    && state
+                        .queue
+                        .as_ref()
+                        .and_then(|q| q.items.get(next_idx))
+                        .is_some_and(|v| v.video_id == next_vid)
                 {
                     audio.stage_gapless_file(next_vid, path);
                 }
@@ -1671,6 +1681,8 @@ fn spawn_next_prefetch_and_gapless(
         if let Ok(stream) = innertube.resolve_audio_stream(&next_vid).await {
             let state = store.get_state().await;
             if state.track_state == VideoState::Unknown
+                || store.queue_revision() != initial_queue_rev
+                || audio.status().generation != initial_audio_gen
                 || store.next_index(false).await != Some(next_idx)
                 || state.video_details.is_none_or(|v| v.id != current_id)
                 || state

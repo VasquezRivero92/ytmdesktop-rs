@@ -150,6 +150,7 @@ fn classify_error_kind(msg: &str) -> AudioErrorKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct AudioStatus {
+    pub generation: u64,
     pub position_secs: f64,
     pub is_playing: bool,
     pub is_finished: bool,
@@ -2122,6 +2123,7 @@ fn audio_thread_main(
             let underruns = active_ctrl.map(|c| c.underrun_samples()).unwrap_or(0);
 
             if let Ok(mut s) = status.lock() {
+                s.generation = sessions.generation;
                 s.position_secs = pos;
                 s.has_track = track_loaded;
                 s.is_playing = track_loaded && !is_empty && !is_paused;
@@ -2137,6 +2139,8 @@ fn audio_thread_main(
                     }
                 }
             }
+        } else if let Ok(mut s) = status.lock() {
+            s.generation = sessions.generation;
         }
 
         let wait = if fading_out.is_some() || fade_in.is_some() {

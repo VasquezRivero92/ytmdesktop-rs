@@ -35,6 +35,7 @@ pub struct PlayerStateStore {
     tx: broadcast::Sender<PlayerEvent>,
     playback_generation: Arc<AtomicU64>,
     like_revision: Arc<AtomicU64>,
+    queue_rev: Arc<AtomicU64>,
 }
 
 impl PlayerStateStore {
@@ -50,11 +51,16 @@ impl PlayerStateStore {
             tx,
             playback_generation: Arc::new(AtomicU64::new(0)),
             like_revision: Arc::new(AtomicU64::new(0)),
+            queue_rev: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn playback_generation(&self) -> u64 {
         self.playback_generation.load(Ordering::Acquire)
+    }
+
+    pub fn queue_revision(&self) -> u64 {
+        self.queue_rev.load(Ordering::Acquire)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<PlayerEvent> {
@@ -90,7 +96,12 @@ impl PlayerStateStore {
     {
         let snapshot = {
             let mut guard = self.state.write().await;
+            let prev_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
             f(&mut guard);
+            let new_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
+            if prev_queue_ptr != new_queue_ptr {
+                self.queue_rev.fetch_add(1, Ordering::AcqRel);
+            }
             guard.clone()
         };
         let _ = self.tx.send(PlayerEvent::StateChanged(snapshot.clone()));
@@ -103,8 +114,13 @@ impl PlayerStateStore {
     {
         let snapshot = {
             let mut guard = self.state.write().await;
+            let prev_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
             if !f(&mut guard) {
                 return None;
+            }
+            let new_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
+            if prev_queue_ptr != new_queue_ptr {
+                self.queue_rev.fetch_add(1, Ordering::AcqRel);
             }
             guard.clone()
         };
@@ -455,6 +471,51 @@ impl PlayerStateStore {
         })
         .await;
         selected
+    }
+
+    /// Atomically verifies that the next expected queue item matches `expected_video_id`
+    /// before mutating `selected_item_index` or `item.selected`.
+    pub async fn try_promote_gapless_next(
+        &self,
+        expected_video_id: &str,
+    ) -> Option<(usize, PlayerQueueItem, Option<String>)> {
+        let (result, snapshot) = {
+            let mut guard = self.state.write().await;
+            let next_idx = {
+                let queue = guard.queue.as_ref()?;
+                if queue.items.is_empty() {
+                    return None;
+                }
+                if queue.repeat_mode == RepeatMode::One {
+                    queue.selected_item_index
+                } else {
+                    let candidate = queue.selected_item_index + 1;
+                    if candidate < queue.items.len() {
+                        candidate
+                    } else if queue.repeat_mode == RepeatMode::All {
+                        0
+                    } else {
+                        return None;
+                    }
+                }
+            };
+
+            let queue = guard.queue.as_mut().map(Arc::make_mut)?;
+            if queue.items.get(next_idx)?.video_id != expected_video_id {
+                return None;
+            }
+
+            queue.selected_item_index = next_idx;
+            for (idx, item) in queue.items.iter_mut().enumerate() {
+                item.selected = idx == next_idx;
+            }
+            self.queue_rev.fetch_add(1, Ordering::AcqRel);
+            let selected = queue.items[next_idx].clone();
+            let playlist_id = guard.playlist_id.clone();
+            ((next_idx, selected, playlist_id), guard.clone())
+        };
+        let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
+        Some(result)
     }
 }
 
@@ -876,10 +937,62 @@ mod tests {
             "CANARY_LB_TOKEN_007",
             "CANARY_COMPANION_TOKEN_008",
         ] {
-            assert!(
-                !json.contains(canary),
-                "canary secret leaked into serialized config: {canary}"
-            );
+                assert!(
+                    !json.contains(canary),
+                    "canary secret leaked into serialized config: {canary}"
+                );
+            }
         }
+
+    #[tokio::test]
+    async fn try_promote_gapless_next_validates_identity_before_mutating() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_queue_items(
+                vec![make_item("A"), make_item("B"), make_item("A")],
+                0,
+            )
+            .await;
+        let rev_before = store.queue_revision();
+
+        // Stale event for "C" must not mutate selection or queue_revision.
+        assert!(store.try_promote_gapless_next("C").await.is_none());
+        let st = store.get_state().await;
+        assert_eq!(st.queue.as_ref().unwrap().selected_item_index, 0);
+        assert!(st.queue.as_ref().unwrap().items[0].selected);
+        assert!(!st.queue.as_ref().unwrap().items[1].selected);
+        assert_eq!(store.queue_revision(), rev_before);
+
+        // Stale event for duplicate "A" at index 2 must not jump over "B" at index 1.
+        assert!(store.try_promote_gapless_next("A").await.is_none());
+        assert_eq!(
+            store
+                .get_state()
+                .await
+                .queue
+                .as_ref()
+                .unwrap()
+                .selected_item_index,
+            0
+        );
+
+        // Matching next item "B" promotes atomically and bumps queue_revision.
+        let (idx, item, _) = store.try_promote_gapless_next("B").await.unwrap();
+        assert_eq!(idx, 1);
+        assert_eq!(item.video_id, "B");
+        assert!(store.queue_revision() > rev_before);
+
+        // RepeatMode::One promotes index 1 ("B") again.
+        store.set_repeat_mode(RepeatMode::One).await;
+        let (idx_one, item_one, _) = store.try_promote_gapless_next("B").await.unwrap();
+        assert_eq!(idx_one, 1);
+        assert_eq!(item_one.video_id, "B");
+
+        // Advance to index 2 ("A") with RepeatMode::All, then wrap to index 0 ("A").
+        store.set_repeat_mode(RepeatMode::All).await;
+        let (idx_two, _, _) = store.try_promote_gapless_next("A").await.unwrap();
+        assert_eq!(idx_two, 2);
+        let (idx_wrap, _, _) = store.try_promote_gapless_next("A").await.unwrap();
+        assert_eq!(idx_wrap, 0);
     }
 }
