@@ -17,12 +17,12 @@ use lastfm::LastFmHandle;
 use listenbrainz::ListenBrainzHandle;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
-use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommand, PlayerStateStore};
+use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommandSender, PlayerStateStore};
 
 pub struct IntegrationManager {
     store: PlayerStateStore,
-    cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
-    auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
+    cmd_tx: PlayerCommandSender,
+    auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
     config: Arc<RwLock<AppConfig>>,
     companion: Option<CompanionServerHandle>,
     discord: Option<DiscordPresenceHandle>,
@@ -33,8 +33,8 @@ pub struct IntegrationManager {
 impl IntegrationManager {
     pub fn new(
         store: PlayerStateStore,
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
-        auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
+        cmd_tx: PlayerCommandSender,
+        auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
         config: Arc<RwLock<AppConfig>>,
     ) -> Self {
         Self {

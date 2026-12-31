@@ -4,7 +4,6 @@ use egui::{
     pos2, vec2, Align, Color32, CornerRadius, Image, Layout, Rect, RichText, ScrollArea, Sense,
     Slider, Stroke, Ui, Vec2,
 };
-use tokio::sync::mpsc;
 use ytmd_audio::dsp::VISUALIZER_BANDS;
 use ytmd_core::{
     AbRepeat, AppConfig, DownloadedTrack, EqualizerConfig, PlayerCommand, PlayerState,
@@ -27,7 +26,7 @@ pub fn render_now_playing(
     palette: &ThemePalette,
     strings: &UiStrings,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     let Some(ref v) = state.video_details else {
         ui.centered_and_justified(|ui| {
@@ -330,7 +329,7 @@ fn upcoming(
     state: &PlayerState,
     p: &ThemePalette,
     images: &mut ImageCache,
-    tx: &mpsc::UnboundedSender<PlayerCommand>,
+    tx: &ytmd_core::PlayerCommandSender,
     en: bool,
 ) {
     let Some(queue) = &state.queue else {
@@ -561,7 +560,7 @@ pub fn render_karaoke_lyrics_panel(
     cfg: &mut AppConfig,
     palette: &ThemePalette,
     strings: &UiStrings,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     let video_id = state
         .video_details
@@ -786,7 +785,7 @@ pub fn render_equalizer_view(
     cfg: &mut AppConfig,
     output_devices: &[String],
     palette: &ThemePalette,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     ScrollArea::vertical().show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -1021,7 +1020,7 @@ pub fn render_downloads_view(
     palette: &ThemePalette,
     strings: &UiStrings,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     ui.horizontal(|ui| {
         ui.label(

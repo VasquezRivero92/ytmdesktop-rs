@@ -9,11 +9,11 @@ fn fixture(ctx: &egui::Context) -> YtmdApp {
     let mut app = YtmdApp::new(
         ctx,
         tokio::runtime::Handle::current(),
-        mpsc::unbounded_channel().0,
+        ytmd_core::player_command_channel(16, 8).0,
         Arc::new(RwLock::new(cfg.clone())),
         cfg,
         broadcast::channel(16).1,
-        mpsc::unbounded_channel().1,
+        mpsc::channel(8).1,
         AudioEngine::silent_for_ui_tests(),
         None,
     );

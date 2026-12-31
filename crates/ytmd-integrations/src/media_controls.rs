@@ -2,9 +2,8 @@ use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
 };
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tracing::warn;
-use ytmd_core::{PlayerCommand, PlayerState, VideoState};
+use ytmd_core::{PlayerCommand, PlayerCommandSender, PlayerState, VideoState};
 
 pub struct OsMediaControls {
     controls: MediaControls,
@@ -14,10 +13,7 @@ pub struct OsMediaControls {
 }
 
 impl OsMediaControls {
-    pub fn new(
-        hwnd: Option<isize>,
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
-    ) -> anyhow::Result<Self> {
+    pub fn new(hwnd: Option<isize>, cmd_tx: PlayerCommandSender) -> anyhow::Result<Self> {
         let hwnd_ptr = hwnd.map(|h| h as *mut std::ffi::c_void);
         let config = PlatformConfig {
             dbus_name: "ytmdesktop_rs",

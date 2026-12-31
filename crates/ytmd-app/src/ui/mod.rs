@@ -54,11 +54,11 @@ type OAuthLoginRx =
 
 pub struct YtmdApp {
     rt: tokio::runtime::Handle,
-    cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: ytmd_core::PlayerCommandSender,
     config: Arc<RwLock<AppConfig>>,
     local_config: AppConfig,
     events_rx: broadcast::Receiver<PlayerEvent>,
-    auth_prompt_rx: mpsc::UnboundedReceiver<PendingAuthRequest>,
+    auth_prompt_rx: mpsc::Receiver<PendingAuthRequest>,
     pending_auth: Option<PendingAuthRequest>,
 
     player_state: PlayerState,
@@ -129,11 +129,11 @@ impl YtmdApp {
     pub fn new(
         ctx: &egui::Context,
         rt: tokio::runtime::Handle,
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+        cmd_tx: ytmd_core::PlayerCommandSender,
         config: Arc<RwLock<AppConfig>>,
         initial_config: AppConfig,
         events_rx: broadcast::Receiver<PlayerEvent>,
-        auth_prompt_rx: mpsc::UnboundedReceiver<PendingAuthRequest>,
+        auth_prompt_rx: mpsc::Receiver<PendingAuthRequest>,
         audio: AudioEngine,
         hwnd: Option<isize>,
     ) -> Self {

@@ -194,7 +194,7 @@ mod tests {
             theme::ThemePalette::from_preset(ytmd_core::ThemePreset::EditorialNoir, None, None);
         let mut images =
             crate::image_cache::ImageCache::new(tokio::runtime::Handle::current(), None);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = ytmd_core::player_command_channel(16, 8);
         let mut times = Vec::new();
         for i in 0..105 {
             let start = Instant::now();

@@ -7,7 +7,6 @@ use egui::{
     pos2, Align, Color32, Context, CornerRadius, Id, Image, Layout, Order, Rect, RichText, Sense,
     Stroke, Vec2,
 };
-use tokio::sync::mpsc;
 use ytmd_core::{PlayerCommand, PlayerState};
 
 pub fn render_watch_overlay(
@@ -16,7 +15,7 @@ pub fn render_watch_overlay(
     state: &PlayerState,
     video_player: &VideoPlayer,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     bottom_bar_height: f32,
 ) {
     let t = ctx.animate_bool_with_time(Id::new("watch_overlay_anim"), *open, 0.24);

@@ -1,12 +1,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 use ytmd_audio::AudioEngine;
 use ytmd_core::{
-    volume_to_amplitude, AbRepeat, AppConfig, LikeStatus, PlayerCommand, PlayerEvent,
-    PlayerQueueItem, PlayerStateStore, SponsorSegment, Thumbnail, VideoDetails, VideoState,
-    VideoType,
+    volume_to_amplitude, AbRepeat, AppConfig, LikeStatus, PlayerCommand, PlayerCommandReceiver,
+    PlayerCommandSender, PlayerEvent, PlayerQueueItem, PlayerStateStore, SponsorSegment, Thumbnail,
+    VideoDetails, VideoState, VideoType,
 };
 use ytmd_innertube::downloads::{export_playlist_m3u, DownloadManager};
 use ytmd_innertube::{lyrics_client, sponsorblock, InnerTubeClient};
@@ -15,8 +15,8 @@ use ytmd_integrations::IntegrationManager;
 type VideoStreamCache = Arc<RwLock<Option<(String, String, String)>>>;
 
 pub async fn run_controller(
-    mut cmd_rx: mpsc::UnboundedReceiver<PlayerCommand>,
-    cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+    mut cmd_rx: PlayerCommandReceiver,
+    cmd_tx: PlayerCommandSender,
     store: PlayerStateStore,
     innertube: InnerTubeClient,
     audio: AudioEngine,

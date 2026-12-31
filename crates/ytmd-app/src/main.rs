@@ -110,8 +110,8 @@ fn main() -> Result<()> {
     }
     let ui_audio = audio.clone();
 
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<PlayerCommand>();
-    let (auth_prompt_tx, auth_prompt_rx) = mpsc::unbounded_channel::<PendingAuthRequest>();
+    let (cmd_tx, cmd_rx) = ytmd_core::player_command_channel(256, 64);
+    let (auth_prompt_tx, auth_prompt_rx) = mpsc::channel::<PendingAuthRequest>(32);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

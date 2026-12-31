@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
-use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommand, PlayerStateStore};
+use ytmd_core::{AppConfig, PendingAuthRequest, PlayerCommandSender, PlayerStateStore};
 
 pub struct CompanionServerHandle {
     task: JoinHandle<()>,
@@ -20,8 +20,8 @@ impl CompanionServerHandle {
         allow_lan: bool,
         cors_wildcard: bool,
         store: PlayerStateStore,
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
-        auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
+        cmd_tx: PlayerCommandSender,
+        auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
         config: Arc<RwLock<AppConfig>>,
     ) -> Self {
         let shared = CompanionSharedState {

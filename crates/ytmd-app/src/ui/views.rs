@@ -3,7 +3,6 @@ use crate::ui::icons;
 use crate::ui::sidebar::NavPage;
 use crate::ui::theme::{format_duration, ThemePalette};
 use egui::{Color32, CornerRadius, Image, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
-use tokio::sync::mpsc;
 use ytmd_core::{
     AlbumOrPlaylistDetail, LibraryData, PlayerCommand, PlayerQueueItem, PlayerState, SearchFilter,
     SearchResultItem, ShelfSection, VideoState,
@@ -176,7 +175,7 @@ fn render_play_or_pause_button(
     playlist_id: Option<String>,
     state: &PlayerState,
     palette: &ThemePalette,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     let is_current = state
         .video_details
@@ -234,7 +233,7 @@ pub fn render_history(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     on_refresh: &mut bool,
 ) {
     // Merge local playback history (newest first) with synced YTM history, deduplicating by video_id
@@ -345,7 +344,7 @@ pub fn render_liked_songs(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     on_refresh: &mut bool,
     on_open_login: &mut bool,
 ) {
@@ -512,7 +511,7 @@ pub fn render_library(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     nav: &mut NavPage,
     on_refresh: &mut bool,
     on_browse: &mut Option<String>,
@@ -675,7 +674,7 @@ fn render_track_list(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     if tracks.is_empty() {
         ui.label(RichText::new("No hay canciones en esta sección.").color(palette.text_secondary));
@@ -818,7 +817,7 @@ pub fn render_search(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     nav: &mut NavPage,
     trigger_search: &mut bool,
     on_browse: &mut Option<String>,
@@ -991,7 +990,7 @@ pub fn render_browse(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     if views.browse_loading {
         ui.horizontal(|ui| {
@@ -1075,7 +1074,7 @@ pub fn render_queue(
     state: &PlayerState,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     ui.heading(
         RichText::new("Cola de reproducción")

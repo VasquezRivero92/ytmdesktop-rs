@@ -2,7 +2,6 @@ use crate::image_cache::ImageCache;
 use crate::ui::icons;
 use crate::ui::theme::{format_duration, ThemePalette};
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Slider, Stroke, Ui, Vec2};
-use tokio::sync::mpsc;
 use ytmd_core::{
     AbRepeat, LikeStatus, PlayerCommand, PlayerState, RepeatMode, SponsorSegment, VideoState,
 };
@@ -16,7 +15,7 @@ pub fn render_player_bar(
     ab_repeat: AbRepeat,
     palette: &ThemePalette,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
     miniplayer_open: &mut bool,
     watch_overlay_open: &mut bool,
 ) {

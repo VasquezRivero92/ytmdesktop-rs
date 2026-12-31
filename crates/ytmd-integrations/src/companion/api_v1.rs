@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock, Semaphore};
 use tower_http::cors::{Any, CorsLayer};
 use ytmd_core::{
-    AppConfig, CompanionAuthToken, PendingAuthRequest, PlayerCommand, PlayerEvent, PlayerState,
-    PlayerStateStore, RepeatMode,
+    AppConfig, CompanionAuthToken, PendingAuthRequest, PlayerCommand, PlayerCommandSendError,
+    PlayerCommandSender, PlayerEvent, PlayerState, PlayerStateStore, RepeatMode,
 };
 
 pub const MAX_TEMP_CODES: usize = 64;
@@ -31,8 +31,8 @@ const WS_AUTH_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct CompanionSharedState {
     pub store: PlayerStateStore,
-    pub cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
-    pub auth_prompt_tx: mpsc::UnboundedSender<PendingAuthRequest>,
+    pub cmd_tx: PlayerCommandSender,
+    pub auth_prompt_tx: mpsc::Sender<PendingAuthRequest>,
     pub config: Arc<RwLock<AppConfig>>,
     pub temp_codes: Arc<RwLock<HashMap<String, TempAuthEntry>>>,
     pub auth_prompt_permits: Arc<Semaphore>,
@@ -326,14 +326,19 @@ async fn post_command(
     };
 
     if let Some(c) = cmd {
-        if shared.cmd_tx.send(c).is_err() {
-            return (
+        match shared.cmd_tx.send(c) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(PlayerCommandSendError::Full) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "PLAYER_BUSY" })),
+            )
+                .into_response(),
+            Err(PlayerCommandSendError::Closed) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "PLAYER_UNAVAILABLE" })),
             )
-                .into_response();
+                .into_response(),
         }
-        StatusCode::NO_CONTENT.into_response()
     } else {
         (
             StatusCode::BAD_REQUEST,
@@ -476,12 +481,19 @@ async fn post_request_token(
         respond_to: resp_tx,
     };
 
-    if shared.auth_prompt_tx.send(req).is_err() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": "AUTHORIZATION_UNAVAILABLE" })),
-        )
-            .into_response();
+    if let Err(err) = shared.auth_prompt_tx.try_send(req) {
+        return match err {
+            mpsc::error::TrySendError::Full(_) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({ "error": "TOO_MANY_AUTH_PROMPTS" })),
+            )
+                .into_response(),
+            mpsc::error::TrySendError::Closed(_) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "AUTHORIZATION_UNAVAILABLE" })),
+            )
+                .into_response(),
+        };
     }
 
     let approved = tokio::time::timeout(Duration::from_secs(30), resp_rx)
@@ -635,8 +647,8 @@ mod tests {
     #[tokio::test]
     async fn metadata_and_auth_check() {
         let store = PlayerStateStore::new(80, false);
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(32, 16);
+        let (auth_tx, _auth_rx) = mpsc::channel(8);
         let mut cfg = AppConfig::default();
         cfg.integrations
             .companion_auth_tokens
@@ -707,8 +719,8 @@ mod tests {
     #[tokio::test]
     async fn request_code_prunes_expired_and_enforces_capacity_limit() {
         let store = PlayerStateStore::new(80, false);
-        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(32, 16);
+        let (auth_tx, _auth_rx) = mpsc::channel(8);
         let mut cfg = AppConfig::default();
         cfg.integrations.companion_server_auth_window_enabled = true;
 
@@ -783,9 +795,9 @@ mod tests {
     #[tokio::test]
     async fn post_command_returns_503_when_controller_channel_closed() {
         let store = PlayerStateStore::new(80, false);
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = ytmd_core::player_command_channel(32, 16);
         drop(cmd_rx);
-        let (auth_tx, _auth_rx) = mpsc::unbounded_channel();
+        let (auth_tx, _auth_rx) = mpsc::channel(8);
         let mut cfg = AppConfig::default();
         cfg.integrations
             .companion_auth_tokens
@@ -818,5 +830,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn post_command_returns_429_when_normal_queue_is_full() {
+        let store = PlayerStateStore::new(80, false);
+        let (cmd_tx, _cmd_rx) = ytmd_core::player_command_channel(1, 4);
+        cmd_tx.send(PlayerCommand::VolumeUp).unwrap();
+        let (auth_tx, _auth_rx) = mpsc::channel(8);
+        let mut cfg = AppConfig::default();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(CompanionAuthToken {
+                id: "1".into(),
+                app_id: "app".into(),
+                app_name: "Test".into(),
+                token: "secret-tok".into(),
+            });
+
+        let shared = CompanionSharedState {
+            store,
+            cmd_tx,
+            auth_prompt_tx: auth_tx,
+            config: Arc::new(RwLock::new(cfg)),
+            temp_codes: Arc::new(RwLock::new(HashMap::new())),
+            auth_prompt_permits: Arc::new(Semaphore::new(MAX_PENDING_AUTH_PROMPTS)),
+        };
+        let app = build_router(shared, true);
+
+        // Normal command when normal queue is saturated must return 429 (not false 204).
+        let busy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"next"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Critical command (pause) still succeeds with 204 via critical channel.
+        let crit = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/command")
+                    .header("Authorization", "secret-tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"command":"pause"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(crit.status(), StatusCode::NO_CONTENT);
     }
 }

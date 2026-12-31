@@ -4,8 +4,7 @@ use super::{
     theme::{self, ThemePalette},
 };
 use egui::{Key, RichText, Ui, Vec2};
-use tokio::sync::mpsc::UnboundedSender;
-use ytmd_core::{PlayerCommand as Cmd, PlayerState, VideoState};
+use ytmd_core::{PlayerCommand as Cmd, PlayerCommandSender, PlayerState, VideoState};
 
 #[allow(clippy::too_many_arguments)]
 pub fn header(
@@ -92,7 +91,7 @@ pub fn dock(
     ui: &mut Ui,
     p: &ThemePalette,
     state: &PlayerState,
-    tx: &UnboundedSender<Cmd>,
+    tx: &PlayerCommandSender,
     mini: &mut bool,
     video: &mut bool,
 ) {

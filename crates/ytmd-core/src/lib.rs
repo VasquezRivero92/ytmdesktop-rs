@@ -4,7 +4,10 @@ pub mod i18n;
 pub mod models;
 pub mod store;
 
-pub use commands::{PendingAuthRequest, PlayerCommand, PlayerEvent, UiNotification};
+pub use commands::{
+    player_command_channel, PendingAuthRequest, PlayerCommand, PlayerCommandReceiver,
+    PlayerCommandSendError, PlayerCommandSender, PlayerEvent, UiNotification,
+};
 pub use config::{
     AppConfig, AppearanceConfig, AuthConfig, CompanionAuthToken, EqualizerConfig, GeneralConfig,
     IntegrationsConfig, LastFmConfig, ListenBrainzConfig, LyricsConfig, NetworkConfig,

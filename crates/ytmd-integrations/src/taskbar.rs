@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use ytmd_core::PlayerCommand;
 
 /// Hints the OS to trim inactive working-set pages when the window is hidden to the tray.
@@ -222,7 +221,7 @@ mod imp {
     const SUBCLASS_ID: usize = 0x5954_4D44;
 
     struct SubclassState {
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+        cmd_tx: ytmd_core::PlayerCommandSender,
         wm_taskbar_created: u32,
         needs_readd: Arc<AtomicBool>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
@@ -242,7 +241,7 @@ mod imp {
     impl TaskbarControls {
         pub fn new(
             hwnd_raw: Option<isize>,
-            cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+            cmd_tx: ytmd_core::PlayerCommandSender,
             wake_ui: Arc<dyn Fn() + Send + Sync>,
         ) -> anyhow::Result<Self> {
             let raw = hwnd_raw
@@ -896,7 +895,7 @@ mod imp {
     impl TaskbarControls {
         pub fn new(
             _hwnd_raw: Option<isize>,
-            _cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+            _cmd_tx: ytmd_core::PlayerCommandSender,
             _wake_ui: Arc<dyn Fn() + Send + Sync>,
         ) -> anyhow::Result<Self> {
             Ok(Self)

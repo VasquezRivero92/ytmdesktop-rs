@@ -22,6 +22,7 @@ use stream_source::BufferedHttpStream;
 use tracing::{error, info, warn};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 256;
+const CRITICAL_COMMAND_CAPACITY: usize = 64;
 const DEVICE_HEALTH_INTERVAL: Duration = Duration::from_millis(1000);
 const RECOVERY_BACKOFF_MS: [u64; 5] = [500, 1000, 2000, 4000, 5000];
 
@@ -141,6 +142,38 @@ struct PrefetchedTrack {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioCommandError {
+    Full,
+    Disconnected,
+}
+
+impl std::fmt::Display for AudioCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full => write!(f, "Audio command queue is full"),
+            Self::Disconnected => write!(f, "Audio engine is disconnected"),
+        }
+    }
+}
+
+impl std::error::Error for AudioCommandError {}
+
+enum CriticalAudioCommand {
+    Play,
+    Pause,
+    Stop,
+    SetMuted(bool),
+    SetOutputDevice(Option<String>),
+    Shutdown,
+}
+
+#[derive(Default)]
+struct LatestAudioControls {
+    volume: Option<f32>,
+    seek: Option<f64>,
+}
+
 enum AudioCommand {
     LoadAndPlay {
         video_id: Option<String>,
@@ -163,20 +196,16 @@ enum AudioCommand {
         user_agent: String,
         content_length: Option<u64>,
     },
-    Play,
-    Pause,
-    Stop,
-    Seek(f64),
-    SetVolume(f32),
-    SetMuted(bool),
     SetSpeed(f32),
     SetCrossfadeSecs(f32),
-    SetOutputDevice(Option<String>),
 }
 
 #[derive(Clone)]
 pub struct AudioEngine {
-    tx: Sender<AudioCommand>,
+    critical_tx: Sender<CriticalAudioCommand>,
+    normal_tx: Sender<AudioCommand>,
+    latest_controls: Arc<Mutex<LatestAudioControls>>,
+    wake_tx: Sender<()>,
     status: Arc<Mutex<AudioStatus>>,
     dsp: SharedDsp,
 }
@@ -185,41 +214,79 @@ impl AudioEngine {
     #[cfg(feature = "ui-tests")]
     pub fn silent_for_ui_tests() -> Self {
         Self {
-            tx: channel::bounded(16).0,
+            critical_tx: channel::bounded(CRITICAL_COMMAND_CAPACITY).0,
+            normal_tx: channel::bounded(16).0,
+            latest_controls: Default::default(),
+            wake_tx: channel::bounded(1).0,
             status: Default::default(),
             dsp: SharedDsp::new(),
         }
     }
 
     pub fn new() -> Result<Self> {
-        let (tx, rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
+        let (critical_tx, critical_rx) =
+            channel::bounded::<CriticalAudioCommand>(CRITICAL_COMMAND_CAPACITY);
+        let (normal_tx, normal_rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
+        let (wake_tx, wake_rx) = channel::bounded::<()>(1);
+        let latest_controls = Arc::new(Mutex::new(LatestAudioControls::default()));
         let status = Arc::new(Mutex::new(AudioStatus::default()));
         let dsp = SharedDsp::new();
         let status_clone = status.clone();
         let dsp_clone = dsp.clone();
+        let latest_clone = latest_controls.clone();
 
         std::thread::Builder::new()
             .name("ytmd-audio-thread".into())
             .spawn(move || {
-                audio_thread_main(rx, status_clone, dsp_clone);
+                audio_thread_main(
+                    critical_rx,
+                    normal_rx,
+                    wake_rx,
+                    latest_clone,
+                    status_clone,
+                    dsp_clone,
+                );
             })?;
 
-        Ok(Self { tx, status, dsp })
+        Ok(Self {
+            critical_tx,
+            normal_tx,
+            latest_controls,
+            wake_tx,
+            status,
+            dsp,
+        })
     }
 
-    fn send_cmd(&self, cmd: AudioCommand) {
-        if let Err(err) = self.tx.try_send(cmd) {
-            match err {
-                TrySendError::Full(_) => {
-                    warn!(
-                        "Audio command queue full ({COMMAND_CHANNEL_CAPACITY}); dropping command"
-                    );
-                }
-                TrySendError::Disconnected(_) => {
-                    warn!("Audio command queue disconnected");
-                }
+    fn send_critical(
+        &self,
+        cmd: CriticalAudioCommand,
+    ) -> std::result::Result<(), AudioCommandError> {
+        self.critical_tx.try_send(cmd).map_err(|err| match err {
+            TrySendError::Full(_) => {
+                warn!(
+                    "Critical audio command queue full ({CRITICAL_COMMAND_CAPACITY}); rejecting command"
+                );
+                AudioCommandError::Full
             }
-        }
+            TrySendError::Disconnected(_) => {
+                warn!("Critical audio command queue disconnected");
+                AudioCommandError::Disconnected
+            }
+        })
+    }
+
+    fn send_cmd(&self, cmd: AudioCommand) -> std::result::Result<(), AudioCommandError> {
+        self.normal_tx.try_send(cmd).map_err(|err| match err {
+            TrySendError::Full(_) => {
+                warn!("Audio command queue full ({COMMAND_CHANNEL_CAPACITY}); dropping command");
+                AudioCommandError::Full
+            }
+            TrySendError::Disconnected(_) => {
+                warn!("Audio command queue disconnected");
+                AudioCommandError::Disconnected
+            }
+        })
     }
 
     pub fn load_and_play(
@@ -253,7 +320,7 @@ impl AudioEngine {
         amplitude: f32,
         muted: bool,
     ) {
-        self.send_cmd(AudioCommand::LoadAndPlay {
+        let _ = self.send_cmd(AudioCommand::LoadAndPlay {
             video_id,
             url,
             mime_type,
@@ -265,7 +332,7 @@ impl AudioEngine {
     }
 
     pub fn load_file_and_play(&self, path: PathBuf, amplitude: f32, muted: bool) {
-        self.send_cmd(AudioCommand::LoadFileAndPlay {
+        let _ = self.send_cmd(AudioCommand::LoadFileAndPlay {
             path,
             amplitude,
             muted,
@@ -280,7 +347,7 @@ impl AudioEngine {
         user_agent: String,
         content_length: Option<u64>,
     ) {
-        self.send_cmd(AudioCommand::Prefetch {
+        let _ = self.send_cmd(AudioCommand::Prefetch {
             video_id,
             url,
             mime_type,
@@ -289,32 +356,65 @@ impl AudioEngine {
         });
     }
 
+    pub fn try_play(&self) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::Play)
+    }
+
+    pub fn try_pause(&self) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::Pause)
+    }
+
+    pub fn try_stop(&self) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::Stop)
+    }
+
+    pub fn try_set_muted(&self, muted: bool) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::SetMuted(muted))
+    }
+
+    pub fn try_set_output_device(
+        &self,
+        device_name: Option<String>,
+    ) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::SetOutputDevice(device_name))
+    }
+
+    pub fn shutdown(&self) -> std::result::Result<(), AudioCommandError> {
+        self.send_critical(CriticalAudioCommand::Shutdown)
+    }
+
     pub fn play(&self) {
-        self.send_cmd(AudioCommand::Play);
+        let _ = self.try_play();
     }
 
     pub fn pause(&self) {
-        self.send_cmd(AudioCommand::Pause);
+        let _ = self.try_pause();
     }
 
     pub fn stop(&self) {
-        self.send_cmd(AudioCommand::Stop);
+        let _ = self.try_stop();
     }
 
     pub fn seek(&self, seconds: f64) {
-        self.send_cmd(AudioCommand::Seek(seconds.max(0.0)));
+        if let Ok(mut guard) = self.latest_controls.lock() {
+            guard.seek = Some(seconds.max(0.0));
+        }
+        let _ = self.wake_tx.try_send(());
     }
 
     pub fn set_volume(&self, amplitude: f32) {
-        self.send_cmd(AudioCommand::SetVolume(amplitude.clamp(0.0, 1.5)));
+        if let Ok(mut guard) = self.latest_controls.lock() {
+            guard.volume = Some(amplitude.clamp(0.0, 1.5));
+        }
+        let _ = self.wake_tx.try_send(());
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.send_cmd(AudioCommand::SetMuted(muted));
+        let _ = self.try_set_muted(muted);
     }
 
     pub fn set_speed(&self, speed: f32) {
-        self.send_cmd(AudioCommand::SetSpeed(speed.clamp(0.5, 2.0)));
+        let _ = self.send_cmd(AudioCommand::SetSpeed(speed.clamp(0.5, 2.0)));
     }
 
     pub fn set_equalizer(&self, enabled: bool, bands_db: [f32; 10]) {
@@ -330,11 +430,11 @@ impl AudioEngine {
     }
 
     pub fn set_crossfade_secs(&self, secs: f32) {
-        self.send_cmd(AudioCommand::SetCrossfadeSecs(secs.clamp(0.0, 12.0)));
+        let _ = self.send_cmd(AudioCommand::SetCrossfadeSecs(secs.clamp(0.0, 12.0)));
     }
 
     pub fn set_output_device(&self, device_name: Option<String>) {
-        self.send_cmd(AudioCommand::SetOutputDevice(device_name));
+        let _ = self.try_set_output_device(device_name);
     }
 
     pub fn tempo(&self) -> Option<f32> {
@@ -774,7 +874,14 @@ fn submit_reopen_track(
     }
 }
 
-fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>, dsp: SharedDsp) {
+fn audio_thread_main(
+    critical_rx: Receiver<CriticalAudioCommand>,
+    normal_rx: Receiver<AudioCommand>,
+    wake_rx: Receiver<()>,
+    latest_controls: Arc<Mutex<LatestAudioControls>>,
+    status: Arc<Mutex<AudioStatus>>,
+    dsp: SharedDsp,
+) {
     let mut desired_device: Option<String> = None;
     let mut recovery = RecoveryBackoff::new_ready();
     let mut output: Option<ActiveOutput> = match open_output_stream_validated(None) {
@@ -960,13 +1067,217 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
     let mut pending_seek: Option<f64> = None;
     let mut finished_emitted = false;
 
+    let mut pending_critical: Option<CriticalAudioCommand> = None;
     let mut pending_cmd: Option<AudioCommand> = None;
     let mut pending_open: Option<OpenResult> = None;
     let mut active_prefetch_cancel: Option<Arc<AtomicBool>> = None;
     let mut last_health_check = Instant::now();
+    let mut shutdown_requested = false;
 
     loop {
-        while let Some(cmd) = pending_cmd.take().or_else(|| rx.try_recv().ok()) {
+        while let Some(crit) = pending_critical
+            .take()
+            .or_else(|| critical_rx.try_recv().ok())
+        {
+            match crit {
+                CriticalAudioCommand::Play => {
+                    pending_pause = false;
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            branch.ramp.gain(),
+                        ));
+                        branch.sink.play();
+                    }
+                    if let Some(ref s) = sink {
+                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                        s.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            ramp_gain,
+                        ));
+                        s.play();
+                    }
+                }
+                CriticalAudioCommand::Pause => {
+                    pending_pause = true;
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.pause();
+                    }
+                    if let Some(ref s) = sink {
+                        s.pause();
+                    }
+                    dsp.clear_spectrum();
+                }
+                CriticalAudioCommand::Stop => {
+                    if let Some(old) = prefetched.take() {
+                        old.cancel.store(true, Ordering::Release);
+                    }
+                    cancel_token(&mut active_prefetch_cancel);
+                    sessions.bump_generation_and_cancel_all();
+                    current_track = None;
+                    pending_seek = None;
+                    pending_pause = false;
+                    if let Some(old_fade) = fading_out.take() {
+                        if let Some(s) = old_fade.session {
+                            s.cancel();
+                        }
+                        old_fade.sink.stop();
+                    }
+                    fade_in = None;
+                    if let Some(old) = sink.take() {
+                        old.stop();
+                    }
+                    dsp.clear_spectrum();
+                    track_loaded = false;
+                    finished_emitted = false;
+                    if let Ok(mut s) = status.lock() {
+                        s.has_track = false;
+                        s.is_playing = false;
+                        s.is_finished = false;
+                        s.position_secs = 0.0;
+                    }
+                }
+                CriticalAudioCommand::SetMuted(muted) => {
+                    current_muted = muted;
+                    if let Some(ref branch) = fading_out {
+                        branch.sink.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            branch.ramp.gain(),
+                        ));
+                    }
+                    if let Some(ref s) = sink {
+                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                        s.set_volume(effective_volume(
+                            current_amplitude,
+                            current_muted,
+                            ramp_gain,
+                        ));
+                    }
+                }
+                CriticalAudioCommand::SetOutputDevice(dev_name) => {
+                    desired_device = dev_name.filter(|s| !s.trim().is_empty());
+                    match open_output_stream_validated(desired_device.as_deref()) {
+                        Ok(new_output) => {
+                            let new_name = new_output.device_name.clone();
+                            let was_paused = pending_pause
+                                || sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
+                            let resume_pos = sessions
+                                .active
+                                .as_ref()
+                                .map(|s| s.control.position_secs())
+                                .or(pending_seek);
+
+                            if let Some(old_fade) = fading_out.take() {
+                                if let Some(s) = old_fade.session {
+                                    s.cancel();
+                                }
+                                old_fade.sink.stop();
+                            }
+                            fade_in = None;
+
+                            if track_loaded || sessions.active.is_some() {
+                                sessions.cancel_active();
+                                if let Some(old_sink) = sink.take() {
+                                    old_sink.stop();
+                                }
+                                output = Some(new_output);
+                                recovery.mark_ready();
+
+                                if let Some(ref src) = current_track {
+                                    pending_seek = resume_pos;
+                                    pending_pause = was_paused;
+                                    track_loaded = false;
+                                    finished_emitted = false;
+                                    submit_reopen_track(src, &open_worker, &mut sessions);
+                                }
+                            } else {
+                                output = Some(new_output);
+                                recovery.mark_ready();
+                            }
+
+                            if let Ok(mut s) = status.lock() {
+                                s.device_state = AudioDeviceState::Ready;
+                                s.active_device = new_name;
+                                s.last_error = None;
+                                s.last_error_kind = None;
+                            }
+                        }
+                        Err(e) => {
+                            error!("Failed to switch audio output device: {e}");
+                            if output.is_none() {
+                                recovery.mark_unavailable(Instant::now());
+                            }
+                            if let Ok(mut s) = status.lock() {
+                                s.last_error = Some(format!("Audio device switch failed: {e}"));
+                                s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
+                            }
+                        }
+                    }
+                }
+                CriticalAudioCommand::Shutdown => {
+                    shutdown_requested = true;
+                    break;
+                }
+            }
+        }
+
+        if shutdown_requested {
+            cancel_token(&mut active_prefetch_cancel);
+            sessions.bump_generation_and_cancel_all();
+            if let Some(old) = prefetched.take() {
+                old.cancel.store(true, Ordering::Release);
+            }
+            if let Some(old_fade) = fading_out.take() {
+                if let Some(s) = old_fade.session {
+                    s.cancel();
+                }
+                old_fade.sink.stop();
+            }
+            if let Some(old_sink) = sink.take() {
+                old_sink.stop();
+            }
+            open_worker.shutdown();
+            prefetch_worker.shutdown();
+            break;
+        }
+
+        if let Ok(mut guard) = latest_controls.lock() {
+            if let Some(amp) = guard.volume.take() {
+                current_amplitude = amp;
+                if let Some(ref branch) = fading_out {
+                    branch.sink.set_volume(effective_volume(
+                        current_amplitude,
+                        current_muted,
+                        branch.ramp.gain(),
+                    ));
+                }
+                if let Some(ref s) = sink {
+                    let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
+                    s.set_volume(effective_volume(
+                        current_amplitude,
+                        current_muted,
+                        ramp_gain,
+                    ));
+                }
+            }
+            if let Some(secs) = guard.seek.take() {
+                if let Some(ref session) = sessions.active {
+                    session.control.request_seek(secs);
+                } else {
+                    pending_seek = Some(secs);
+                }
+            }
+        }
+
+        let mut normal_budget = 8usize;
+        while normal_budget > 0 {
+            let Some(cmd) = pending_cmd.take().or_else(|| normal_rx.try_recv().ok()) else {
+                break;
+            };
+            normal_budget -= 1;
             match cmd {
                 AudioCommand::LoadAndPlay {
                     video_id,
@@ -1192,108 +1503,6 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                         cancel,
                     });
                 }
-                AudioCommand::Play => {
-                    pending_pause = false;
-                    if let Some(ref branch) = fading_out {
-                        branch.sink.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            branch.ramp.gain(),
-                        ));
-                        branch.sink.play();
-                    }
-                    if let Some(ref s) = sink {
-                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
-                        s.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            ramp_gain,
-                        ));
-                        s.play();
-                    }
-                }
-                AudioCommand::Pause => {
-                    pending_pause = true;
-                    if let Some(ref branch) = fading_out {
-                        branch.sink.pause();
-                    }
-                    if let Some(ref s) = sink {
-                        s.pause();
-                    }
-                    dsp.clear_spectrum();
-                }
-                AudioCommand::Stop => {
-                    if let Some(old) = prefetched.take() {
-                        old.cancel.store(true, Ordering::Release);
-                    }
-                    cancel_token(&mut active_prefetch_cancel);
-                    sessions.bump_generation_and_cancel_all();
-                    current_track = None;
-                    pending_seek = None;
-                    pending_pause = false;
-                    if let Some(old_fade) = fading_out.take() {
-                        if let Some(s) = old_fade.session {
-                            s.cancel();
-                        }
-                        old_fade.sink.stop();
-                    }
-                    fade_in = None;
-                    if let Some(old) = sink.take() {
-                        old.stop();
-                    }
-                    dsp.clear_spectrum();
-                    track_loaded = false;
-                    finished_emitted = false;
-                    if let Ok(mut s) = status.lock() {
-                        s.has_track = false;
-                        s.is_playing = false;
-                        s.is_finished = false;
-                        s.position_secs = 0.0;
-                    }
-                }
-                AudioCommand::Seek(secs) => {
-                    if let Some(ref session) = sessions.active {
-                        session.control.request_seek(secs);
-                    } else {
-                        pending_seek = Some(secs);
-                    }
-                }
-                AudioCommand::SetVolume(amp) => {
-                    current_amplitude = amp;
-                    if let Some(ref branch) = fading_out {
-                        branch.sink.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            branch.ramp.gain(),
-                        ));
-                    }
-                    if let Some(ref s) = sink {
-                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
-                        s.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            ramp_gain,
-                        ));
-                    }
-                }
-                AudioCommand::SetMuted(muted) => {
-                    current_muted = muted;
-                    if let Some(ref branch) = fading_out {
-                        branch.sink.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            branch.ramp.gain(),
-                        ));
-                    }
-                    if let Some(ref s) = sink {
-                        let ramp_gain = fade_in.as_ref().map(|r| r.gain()).unwrap_or(1.0);
-                        s.set_volume(effective_volume(
-                            current_amplitude,
-                            current_muted,
-                            ramp_gain,
-                        ));
-                    }
-                }
                 AudioCommand::SetSpeed(speed) => {
                     current_speed = speed.clamp(0.5, 2.0);
                     if let Some(ref s) = sink {
@@ -1302,66 +1511,6 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                 }
                 AudioCommand::SetCrossfadeSecs(secs) => {
                     crossfade_secs = secs.clamp(0.0, 12.0);
-                }
-                AudioCommand::SetOutputDevice(dev_name) => {
-                    desired_device = dev_name.filter(|s| !s.trim().is_empty());
-                    match open_output_stream_validated(desired_device.as_deref()) {
-                        Ok(new_output) => {
-                            let new_name = new_output.device_name.clone();
-                            let was_paused = pending_pause
-                                || sink.as_ref().map(|s| s.is_paused()).unwrap_or(false);
-                            let resume_pos = sessions
-                                .active
-                                .as_ref()
-                                .map(|s| s.control.position_secs())
-                                .or(pending_seek);
-
-                            if let Some(old_fade) = fading_out.take() {
-                                if let Some(s) = old_fade.session {
-                                    s.cancel();
-                                }
-                                old_fade.sink.stop();
-                            }
-                            fade_in = None;
-
-                            if track_loaded || sessions.active.is_some() {
-                                sessions.cancel_active();
-                                if let Some(old_sink) = sink.take() {
-                                    old_sink.stop();
-                                }
-                                output = Some(new_output);
-                                recovery.mark_ready();
-
-                                if let Some(ref src) = current_track {
-                                    pending_seek = resume_pos;
-                                    pending_pause = was_paused;
-                                    track_loaded = false;
-                                    finished_emitted = false;
-                                    submit_reopen_track(src, &open_worker, &mut sessions);
-                                }
-                            } else {
-                                output = Some(new_output);
-                                recovery.mark_ready();
-                            }
-
-                            if let Ok(mut s) = status.lock() {
-                                s.device_state = AudioDeviceState::Ready;
-                                s.active_device = new_name;
-                                s.last_error = None;
-                                s.last_error_kind = None;
-                            }
-                        }
-                        Err(e) => {
-                            error!("Failed to switch audio output device: {e}");
-                            if output.is_none() {
-                                recovery.mark_unavailable(Instant::now());
-                            }
-                            if let Ok(mut s) = status.lock() {
-                                s.last_error = Some(format!("Audio device switch failed: {e}"));
-                                s.last_error_kind = Some(AudioErrorKind::DeviceUnavailable);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1634,9 +1783,9 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
         } else {
             500
         };
-        channel::select! {
-            recv(rx) -> cmd => match cmd {
-                Ok(cmd) => pending_cmd = Some(cmd),
+        channel::select_biased! {
+            recv(critical_rx) -> crit => match crit {
+                Ok(crit) => pending_critical = Some(crit),
                 Err(_) => {
                     cancel_token(&mut active_prefetch_cancel);
                     sessions.bump_generation_and_cancel_all();
@@ -1657,6 +1806,12 @@ fn audio_thread_main(rx: Receiver<AudioCommand>, status: Arc<Mutex<AudioStatus>>
                     break;
                 }
             },
+            recv(wake_rx) -> _ => {}
+            recv(normal_rx) -> cmd => {
+                if let Ok(cmd) = cmd {
+                    pending_cmd = Some(cmd);
+                }
+            }
             recv(open_rx) -> result => pending_open = result.ok(),
             default(Duration::from_millis(wait)) => {}
         }
@@ -1878,5 +2033,65 @@ mod tests {
         assert!(cancel_b.load(Ordering::Acquire));
         assert!(sessions.active.is_none());
         assert!(sessions.opening.is_none());
+    }
+
+    #[test]
+    fn audio_engine_coalesces_1000_volume_seek_and_prioritizes_critical_commands() {
+        let (critical_tx, critical_rx) =
+            channel::bounded::<CriticalAudioCommand>(CRITICAL_COMMAND_CAPACITY);
+        let (normal_tx, normal_rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
+        let (wake_tx, wake_rx) = channel::bounded::<()>(1);
+        let latest_controls = Arc::new(Mutex::new(LatestAudioControls::default()));
+        let engine = AudioEngine {
+            critical_tx,
+            normal_tx,
+            latest_controls: latest_controls.clone(),
+            wake_tx,
+            status: Default::default(),
+            dsp: SharedDsp::new(),
+        };
+
+        // Flood 1,000 seeks and 1,000 volume changes (latest-wins).
+        for i in 0..1000 {
+            engine.seek(i as f64);
+            engine.set_volume((i as f32) / 1000.0);
+        }
+        // Saturate normal queue to capacity (256).
+        for i in 0..COMMAND_CHANNEL_CAPACITY {
+            assert_eq!(
+                engine.send_cmd(AudioCommand::SetSpeed(1.0 + (i % 5) as f32 * 0.1)),
+                Ok(())
+            );
+        }
+        assert_eq!(
+            engine.send_cmd(AudioCommand::SetSpeed(1.25)),
+            Err(AudioCommandError::Full)
+        );
+
+        // Critical commands must still be accepted even when normal queue is full.
+        assert_eq!(engine.try_set_muted(true), Ok(()));
+        assert_eq!(engine.try_pause(), Ok(()));
+        assert_eq!(engine.try_stop(), Ok(()));
+
+        // Latest-wins controls retain the exact final values and wake signal was coalesced.
+        let latest = latest_controls.lock().unwrap();
+        assert_eq!(latest.seek, Some(999.0));
+        assert_eq!(latest.volume, Some(0.999));
+        assert!(wake_rx.try_recv().is_ok());
+
+        // Critical receiver delivers Mute, Pause, Stop immediately.
+        assert!(matches!(
+            critical_rx.try_recv(),
+            Ok(CriticalAudioCommand::SetMuted(true))
+        ));
+        assert!(matches!(
+            critical_rx.try_recv(),
+            Ok(CriticalAudioCommand::Pause)
+        ));
+        assert!(matches!(
+            critical_rx.try_recv(),
+            Ok(CriticalAudioCommand::Stop)
+        ));
+        assert_eq!(normal_rx.len(), COMMAND_CHANNEL_CAPACITY);
     }
 }

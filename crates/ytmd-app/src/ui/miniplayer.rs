@@ -7,7 +7,6 @@ use crate::ui::theme::{
 use egui::{
     pos2, vec2, Color32, Context, CornerRadius, Image, Rect, RichText, Sense, Stroke, Vec2,
 };
-use tokio::sync::mpsc;
 use ytmd_core::{LikeStatus, PlayerCommand, PlayerState, RepeatMode, VideoState};
 
 pub fn render_miniplayer(
@@ -16,7 +15,7 @@ pub fn render_miniplayer(
     show_queue: &mut bool,
     state: &PlayerState,
     images: &mut ImageCache,
-    cmd_tx: &mpsc::UnboundedSender<PlayerCommand>,
+    cmd_tx: &ytmd_core::PlayerCommandSender,
 ) {
     let queue_items: &[ytmd_core::PlayerQueueItem] = state
         .queue

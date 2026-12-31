@@ -1,9 +1,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc};
-use tokio::sync::mpsc;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use ytmd_core::PlayerCommand;
+use ytmd_core::{PlayerCommand, PlayerCommandSender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -23,7 +22,7 @@ impl AppTray {
         icon_png_bytes: &[u8],
         hwnd: Option<isize>,
         window_visible: Arc<AtomicBool>,
-        cmd_tx: mpsc::UnboundedSender<PlayerCommand>,
+        cmd_tx: PlayerCommandSender,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let img = image::load_from_memory(icon_png_bytes)?.into_rgba8();

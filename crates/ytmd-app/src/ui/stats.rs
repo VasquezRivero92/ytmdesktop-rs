@@ -29,12 +29,7 @@ impl Dashboard {
             let _ = tx.send(crate::history::summary(days, filter));
         });
     }
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        p: &ThemePalette,
-        tx: &mpsc::UnboundedSender<PlayerCommand>,
-    ) {
+    pub fn show(&mut self, ui: &mut Ui, p: &ThemePalette, tx: &ytmd_core::PlayerCommandSender) {
         if let Some(rx) = self.rx.as_mut() {
             match rx.try_recv() {
                 Ok(res) => {

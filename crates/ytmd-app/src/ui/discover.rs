@@ -8,9 +8,9 @@ use crate::image_cache::ImageCache;
 use egui::{
     pos2, vec2, Align2, Color32 as C, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
-use tokio::sync::mpsc::UnboundedSender;
 use ytmd_core::{
-    PlayerCommand as Cmd, PlayerQueueItem, PlayerState, ShelfItem, ShelfSection, VideoState,
+    PlayerCommand as Cmd, PlayerCommandSender, PlayerQueueItem, PlayerState, ShelfItem,
+    ShelfSection, VideoState,
 };
 
 pub(super) fn text(ui: &Ui, rect: Rect, s: &str, size: f32, col: C) {
@@ -116,7 +116,7 @@ fn active(item: &ShelfItem, state: &PlayerState) -> bool {
 fn open(
     item: &ShelfItem,
     state: &PlayerState,
-    tx: &UnboundedSender<Cmd>,
+    tx: &PlayerCommandSender,
     nav: &mut NavPage,
     browse: &mut Option<String>,
 ) {
@@ -167,7 +167,7 @@ fn featured(
     state: &PlayerState,
     p: &ThemePalette,
     images: &mut ImageCache,
-    tx: &UnboundedSender<Cmd>,
+    tx: &PlayerCommandSender,
     nav: &mut NavPage,
     browse: &mut Option<String>,
 ) {
@@ -378,7 +378,7 @@ pub fn render_shelves(
     state: &PlayerState,
     p: &ThemePalette,
     images: &mut ImageCache,
-    tx: &UnboundedSender<Cmd>,
+    tx: &PlayerCommandSender,
     nav: &mut NavPage,
     refresh: &mut bool,
     browse: &mut Option<String>,
