@@ -364,17 +364,21 @@ impl RangeFetcher for HttpRangeFetcher {
 
 struct StreamBufferState {
     data: Vec<u8>,
-    read_pos: usize,
+    base_offset: u64,
+    read_pos: u64,
     total_len: Option<u64>,
     finished: bool,
     error: Option<String>,
+    prefetch_running: bool,
 }
 
-/// Sequential HTTP stream with background prefetching into RAM and retries.
-/// Eliminates network stalls inside the audio decode loop.
+/// Sequential HTTP stream with a bounded sliding-window prefetch buffer and retries.
+/// Eliminates network stalls inside the audio decode loop without truncating streams
+/// larger than `MAX_BUFFERED_STREAM_BYTES`.
 pub struct BufferedHttpStream {
+    fetcher: Arc<dyn RangeFetcher>,
     shared: Arc<(Mutex<StreamBufferState>, Condvar)>,
-    pos: usize,
+    pos: u64,
     cancel: Arc<AtomicBool>,
 }
 
@@ -397,8 +401,9 @@ impl BufferedHttpStream {
         if cancel.load(Ordering::Acquire) {
             return Err(anyhow!("Stream cancelled before initial fetch"));
         }
+        let fetcher_dyn: Arc<dyn RangeFetcher> = fetcher;
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
-        let (mut first_chunk, detected_len) = fetcher.fetch_range(0, first_end)?;
+        let (mut first_chunk, detected_len) = fetcher_dyn.fetch_range(0, first_end)?;
         let total_len = detected_len.or(known_len);
         let first_len = first_chunk.len() as u64;
         let already_done =
@@ -415,33 +420,31 @@ impl BufferedHttpStream {
         let shared = Arc::new((
             Mutex::new(StreamBufferState {
                 data: first_chunk,
+                base_offset: 0,
                 read_pos: 0,
                 total_len,
                 finished: already_done,
                 error: None,
+                prefetch_running: false,
             }),
             Condvar::new(),
         ));
 
-        if !already_done {
-            let shared_bg = shared.clone();
-            let cancel_bg = cancel.clone();
-            std::thread::Builder::new()
-                .name("ytmd-prefetch-thread".into())
-                .spawn(move || {
-                    prefetch_loop(fetcher, shared_bg, cancel_bg);
-                })?;
-        }
-
-        Ok(Self {
+        let stream = Self {
+            fetcher: fetcher_dyn,
             shared,
             pos: 0,
             cancel,
-        })
+        };
+        if !already_done {
+            stream.ensure_prefetch_running();
+        }
+        Ok(stream)
     }
 
     pub fn clone_at_start(&self) -> Self {
         Self {
+            fetcher: self.fetcher.clone(),
             shared: self.shared.clone(),
             pos: 0,
             cancel: self.cancel.clone(),
@@ -462,10 +465,40 @@ impl BufferedHttpStream {
         let (lock, _) = &*self.shared;
         lock.lock().map(|g| g.data.len()).unwrap_or(0)
     }
+
+    fn ensure_prefetch_running(&self) {
+        let (lock, _) = &*self.shared;
+        let should_spawn = {
+            let mut guard = lock.lock().unwrap();
+            if !guard.prefetch_running && !guard.finished && guard.error.is_none() {
+                guard.prefetch_running = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_spawn {
+            let fetcher = self.fetcher.clone();
+            let shared = self.shared.clone();
+            let cancel = self.cancel.clone();
+            if let Err(err) = std::thread::Builder::new()
+                .name("ytmd-prefetch-thread".into())
+                .spawn(move || {
+                    prefetch_loop(fetcher, shared, cancel);
+                })
+            {
+                let mut guard = lock.lock().unwrap();
+                guard.prefetch_running = false;
+                guard.error = Some(format!("Failed to spawn prefetch thread: {err}"));
+                let (_, cvar) = &*self.shared;
+                cvar.notify_all();
+            }
+        }
+    }
 }
 
-fn prefetch_loop<F: RangeFetcher>(
-    fetcher: Arc<F>,
+fn prefetch_loop(
+    fetcher: Arc<dyn RangeFetcher>,
     shared: Arc<(Mutex<StreamBufferState>, Condvar)>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -473,59 +506,73 @@ fn prefetch_loop<F: RangeFetcher>(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-
-        let (offset, total_len) = {
             let mut guard = lock.lock().unwrap();
-            loop {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                if guard.finished {
-                    return;
-                }
-                if guard.data.len() >= MAX_BUFFERED_STREAM_BYTES {
-                    guard.finished = true;
-                    cvar.notify_all();
-                    return;
-                }
-                if guard.data.len().saturating_sub(guard.read_pos) < MAX_PREFETCH_AHEAD {
-                    break;
-                }
-                let (new_guard, _) = cvar
-                    .wait_timeout(guard, Duration::from_millis(250))
-                    .unwrap();
-                guard = new_guard;
-            }
-            (guard.data.len() as u64, guard.total_len)
-        };
-
-        if let Some(t) = total_len {
-            if offset >= t {
-                let mut guard = lock.lock().unwrap();
-                guard.finished = true;
-                cvar.notify_all();
-                break;
-            }
-        }
-
-        let remaining_budget = (MAX_BUFFERED_STREAM_BYTES as u64).saturating_sub(offset);
-        if remaining_budget == 0 {
-            let mut guard = lock.lock().unwrap();
-            guard.finished = true;
+            guard.prefetch_running = false;
             cvar.notify_all();
             break;
         }
-        let mut end = offset + (PREFETCH_CHUNK_SIZE as u64).min(remaining_budget) - 1;
+
+        let (offset, total_len, chunk_budget) = {
+            let mut guard = lock.lock().unwrap();
+            loop {
+                if cancel.load(Ordering::Relaxed) || guard.finished || guard.error.is_some() {
+                    guard.prefetch_running = false;
+                    cvar.notify_all();
+                    return;
+                }
+
+                // Evict already-consumed bytes from the front of the sliding window
+                // before checking buffer capacity so long streams never hit a false EOF.
+                let consumed = guard.read_pos.saturating_sub(guard.base_offset) as usize;
+                let evict = consumed.min(guard.data.len());
+                if evict > 0
+                    && (guard.data.len() >= MAX_BUFFERED_STREAM_BYTES
+                        || guard.data.len() + PREFETCH_CHUNK_SIZE > MAX_BUFFERED_STREAM_BYTES)
+                {
+                    guard.data.drain(..evict);
+                    guard.base_offset += evict as u64;
+                }
+
+                let next_offset = guard.base_offset + guard.data.len() as u64;
+                if let Some(t) = guard.total_len {
+                    if next_offset >= t {
+                        guard.finished = true;
+                        guard.prefetch_running = false;
+                        cvar.notify_all();
+                        return;
+                    }
+                }
+
+                let free_space = MAX_BUFFERED_STREAM_BYTES.saturating_sub(guard.data.len());
+                let ahead = next_offset.saturating_sub(guard.read_pos);
+                if free_space > 0 && ahead < MAX_PREFETCH_AHEAD as u64 {
+                    break (
+                        next_offset,
+                        guard.total_len,
+                        free_space.min(PREFETCH_CHUNK_SIZE),
+                    );
+                }
+
+                let (new_guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap();
+                guard = new_guard;
+            }
+        };
+
+        let mut end = offset + (chunk_budget as u64) - 1;
         if let Some(t) = total_len {
             end = end.min(t - 1);
         }
+        let requested_len = end - offset + 1;
 
         let mut fetched: Option<(Vec<u8>, Option<u64>)> = None;
         let mut last_err = None;
         for attempt in 0..3 {
             if cancel.load(Ordering::Relaxed) {
+                let mut guard = lock.lock().unwrap();
+                guard.prefetch_running = false;
+                cvar.notify_all();
                 return;
             }
             match fetcher.fetch_range(offset, end) {
@@ -554,24 +601,41 @@ fn prefetch_loop<F: RangeFetcher>(
         match fetched {
             Some((chunk, detected_len)) => {
                 let mut guard = lock.lock().unwrap();
+                // If a seek reset the sliding window while this range was in flight, discard it.
+                if guard.base_offset + guard.data.len() as u64 != offset {
+                    continue;
+                }
+                if let (Some(existing), Some(new_len)) = (guard.total_len, detected_len) {
+                    if existing != new_len {
+                        guard.error = Some(format!(
+                            "Stream representation changed: expected total {existing}, got {new_len}"
+                        ));
+                        guard.prefetch_running = false;
+                        cvar.notify_all();
+                        return;
+                    }
+                }
                 if guard.total_len.is_none() {
                     guard.total_len = detected_len;
                 }
-                let chunk_len = chunk.len();
+                let chunk_len = chunk.len() as u64;
                 guard.data.extend_from_slice(&chunk);
+                let buffered_end = guard.base_offset + guard.data.len() as u64;
                 if chunk_len == 0
-                    || guard
-                        .total_len
-                        .map(|t| guard.data.len() as u64 >= t)
-                        .unwrap_or(false)
+                    || chunk_len < requested_len
+                    || guard.total_len.map(|t| buffered_end >= t).unwrap_or(false)
                 {
                     guard.finished = true;
+                    guard.prefetch_running = false;
+                    cvar.notify_all();
+                    return;
                 }
                 cvar.notify_all();
             }
             None => {
                 let mut guard = lock.lock().unwrap();
                 guard.error = last_err;
+                guard.prefetch_running = false;
                 cvar.notify_all();
                 break;
             }
@@ -594,16 +658,27 @@ impl Read for BufferedHttpStream {
                     "Stream cancelled",
                 ));
             }
-            if self.pos < guard.data.len() {
-                let avail = &guard.data[self.pos..];
+
+            let window_end = guard.base_offset + guard.data.len() as u64;
+            if self.pos < guard.base_offset || self.pos > window_end + MAX_PREFETCH_AHEAD as u64 {
+                // Reposition sliding window when reading outside the retained range.
+                guard.data.clear();
+                guard.base_offset = self.pos;
+                guard.read_pos = self.pos;
+                guard.finished = false;
+                cvar.notify_all();
+            }
+
+            let window_end = guard.base_offset + guard.data.len() as u64;
+            if self.pos >= guard.base_offset && self.pos < window_end {
+                let idx = (self.pos - guard.base_offset) as usize;
+                let avail = &guard.data[idx..];
                 let n = avail.len().min(buf.len());
                 buf[..n].copy_from_slice(&avail[..n]);
-                self.pos += n;
+                self.pos += n as u64;
                 if self.pos > guard.read_pos {
                     guard.read_pos = self.pos;
-                    if guard.data.len().saturating_sub(guard.read_pos) < MAX_PREFETCH_AHEAD {
-                        cvar.notify_all();
-                    }
+                    cvar.notify_all();
                 }
                 return Ok(n);
             }
@@ -612,6 +687,12 @@ impl Read for BufferedHttpStream {
             }
             if guard.finished {
                 return Ok(0);
+            }
+            if !guard.prefetch_running {
+                drop(guard);
+                self.ensure_prefetch_running();
+                guard = lock.lock().unwrap();
+                continue;
             }
             let (new_guard, _) = cvar
                 .wait_timeout(guard, Duration::from_millis(200))
@@ -624,55 +705,52 @@ impl Read for BufferedHttpStream {
 impl Seek for BufferedHttpStream {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
         let (lock, cvar) = &*self.shared;
-        let mut guard = lock.lock().unwrap();
+        let need_prefetch = {
+            let mut guard = lock.lock().unwrap();
 
-        let target: i64 = match style {
-            SeekFrom::Start(offset) => offset as i64,
-            SeekFrom::Current(delta) => self.pos as i64 + delta,
-            SeekFrom::End(delta) => {
-                let len = guard.total_len.unwrap_or(guard.data.len() as u64) as i64;
-                len + delta
-            }
-        };
+            let target: i64 = match style {
+                SeekFrom::Start(offset) => offset as i64,
+                SeekFrom::Current(delta) => self.pos as i64 + delta,
+                SeekFrom::End(delta) => {
+                    let len = guard
+                        .total_len
+                        .unwrap_or(guard.base_offset + guard.data.len() as u64)
+                        as i64;
+                    len + delta
+                }
+            };
 
-        if target < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Seek before start of stream",
-            ));
-        }
-
-        let target_usize = target as usize;
-        if target_usize > guard.read_pos {
-            guard.read_pos = target_usize;
-            cvar.notify_all();
-        }
-        while target_usize > guard.data.len() {
-            if self.cancel.load(Ordering::Relaxed) {
+            if target < 0 {
                 return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Stream cancelled",
+                    io::ErrorKind::InvalidInput,
+                    "Seek before start of stream",
                 ));
             }
-            if let Some(ref err) = guard.error {
-                return Err(io::Error::other(err.clone()));
-            }
-            if guard.finished {
-                break;
-            }
-            let (new_guard, _) = cvar
-                .wait_timeout(guard, Duration::from_millis(200))
-                .unwrap();
-            guard = new_guard;
-        }
 
-        let clamped = target_usize.min(guard.data.len());
-        self.pos = clamped;
-        guard.read_pos = clamped;
-        if guard.data.len().saturating_sub(guard.read_pos) < MAX_PREFETCH_AHEAD {
+            let mut target_u64 = target as u64;
+            if let Some(total) = guard.total_len {
+                target_u64 = target_u64.min(total);
+            }
+
+            let window_end = guard.base_offset + guard.data.len() as u64;
+            if target_u64 < guard.base_offset || target_u64 > window_end + MAX_PREFETCH_AHEAD as u64
+            {
+                guard.data.clear();
+                guard.base_offset = target_u64;
+                guard.read_pos = target_u64;
+                guard.finished = false;
+            } else if target_u64 > guard.read_pos {
+                guard.read_pos = target_u64;
+            }
+            self.pos = target_u64;
             cvar.notify_all();
+            !guard.prefetch_running && !guard.finished && guard.error.is_none()
+        };
+
+        if need_prefetch {
+            self.ensure_prefetch_running();
         }
-        Ok(self.pos as u64)
+        Ok(self.pos)
     }
 }
 
@@ -689,7 +767,8 @@ impl MediaSource for BufferedHttpStream {
 pub struct PagedStreamReader<F: RangeFetcher> {
     fetcher: F,
     pos: u64,
-    total_len: u64,
+    total_len: Option<u64>,
+    eof_pos: Option<u64>,
     cache: HashMap<u64, Vec<u8>>,
     lru: Vec<u64>,
     cancel: Arc<AtomicBool>,
@@ -714,9 +793,12 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
         }
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
         let (first_chunk, detected_len) = fetcher.fetch_range(0, first_end)?;
-        let total_len = detected_len
-            .or(known_len)
-            .unwrap_or(first_chunk.len() as u64);
+        let total_len = detected_len.or(known_len);
+        let eof_pos = if first_chunk.len() < CHUNK_SIZE {
+            Some(first_chunk.len() as u64)
+        } else {
+            None
+        };
 
         let mut cache = HashMap::new();
         cache.insert(0, first_chunk);
@@ -725,14 +807,19 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
             fetcher,
             pos: 0,
             total_len,
+            eof_pos,
             cache,
             lru: vec![0],
             cancel,
         })
     }
 
-    pub fn total_len(&self) -> u64 {
-        self.total_len
+    pub fn total_len(&self) -> Option<u64> {
+        self.total_len.or(self.eof_pos)
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.values().map(|v| v.len()).sum()
     }
 
     fn get_chunk(&mut self, chunk_idx: u64) -> io::Result<&[u8]> {
@@ -744,12 +831,16 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
         }
         if !self.cache.contains_key(&chunk_idx) {
             let start = chunk_idx * CHUNK_SIZE as u64;
-            if start >= self.total_len {
+            if self.total_len.or(self.eof_pos).is_some_and(|t| start >= t) {
                 return Ok(&[]);
             }
-            let end = (start + CHUNK_SIZE as u64 - 1).min(self.total_len - 1);
+            let end = match self.total_len {
+                Some(t) => (start + CHUNK_SIZE as u64 - 1).min(t - 1),
+                None => start + CHUNK_SIZE as u64 - 1,
+            };
+            let requested_len = end - start + 1;
             let mut last_err = None;
-            let mut data = None;
+            let mut fetched: Option<(Vec<u8>, Option<u64>)> = None;
             for attempt in 0..3 {
                 if self.cancel.load(Ordering::Acquire) {
                     return Err(io::Error::new(
@@ -758,8 +849,8 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
                     ));
                 }
                 match self.fetcher.fetch_range(start, end) {
-                    Ok((bytes, _)) => {
-                        data = Some(bytes);
+                    Ok(res) => {
+                        fetched = Some(res);
                         break;
                     }
                     Err(e) => {
@@ -775,14 +866,29 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
                     }
                 }
             }
-            let data = match data {
-                Some(bytes) => bytes,
+            let (data, detected_len) = match fetched {
+                Some(res) => res,
                 None => {
                     return Err(io::Error::other(
                         last_err.unwrap_or_else(|| anyhow!("HTTP range request failed")),
                     ));
                 }
             };
+            if let (Some(existing), Some(new_len)) = (self.total_len, detected_len) {
+                if existing != new_len {
+                    return Err(io::Error::other(StreamFetchError::MalformedContentRange(
+                        format!(
+                            "Stream representation changed: expected {existing}, got {new_len}"
+                        ),
+                    )));
+                }
+            }
+            if self.total_len.is_none() {
+                self.total_len = detected_len;
+            }
+            if (data.len() as u64) < requested_len {
+                self.eof_pos = Some(start + data.len() as u64);
+            }
 
             if self.cache.len() >= MAX_CACHED_CHUNKS {
                 if let Some(oldest) = self.lru.first().copied() {
@@ -809,7 +915,12 @@ impl<F: RangeFetcher> Read for PagedStreamReader<F> {
                 "Stream cancelled",
             ));
         }
-        if self.pos >= self.total_len || buf.is_empty() {
+        if buf.is_empty()
+            || self
+                .total_len
+                .or(self.eof_pos)
+                .is_some_and(|t| self.pos >= t)
+        {
             return Ok(0);
         }
         let chunk_idx = self.pos / CHUNK_SIZE as u64;
@@ -828,10 +939,19 @@ impl<F: RangeFetcher> Read for PagedStreamReader<F> {
 
 impl<F: RangeFetcher> Seek for PagedStreamReader<F> {
     fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let known_total = self.total_len.or(self.eof_pos);
         let new_pos: i64 = match style {
             SeekFrom::Start(offset) => offset as i64,
             SeekFrom::Current(delta) => self.pos as i64 + delta,
-            SeekFrom::End(delta) => self.total_len as i64 + delta,
+            SeekFrom::End(delta) => {
+                let total = known_total.ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Cannot seek from end when total stream length is unknown",
+                    )
+                })?;
+                total as i64 + delta
+            }
         };
         if new_pos < 0 {
             return Err(io::Error::new(
@@ -839,7 +959,11 @@ impl<F: RangeFetcher> Seek for PagedStreamReader<F> {
                 "Seek before start of stream",
             ));
         }
-        self.pos = (new_pos as u64).min(self.total_len);
+        let mut target = new_pos as u64;
+        if let Some(total) = known_total {
+            target = target.min(total);
+        }
+        self.pos = target;
         Ok(self.pos)
     }
 }
@@ -850,7 +974,7 @@ impl<F: RangeFetcher> MediaSource for PagedStreamReader<F> {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.total_len)
+        self.total_len.or(self.eof_pos)
     }
 }
 
@@ -893,7 +1017,7 @@ mod tests {
 
         assert!(reader.is_seekable());
         assert_eq!(reader.byte_len(), Some(total as u64));
-        assert_eq!(reader.total_len(), total as u64);
+        assert_eq!(reader.total_len(), Some(total as u64));
 
         let mut out = vec![0u8; 50];
         reader
@@ -1087,17 +1211,171 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn buffered_stream_respects_ram_budget_cap() {
-        let total = MAX_BUFFERED_STREAM_BYTES + CHUNK_SIZE * 2;
-        let data = vec![0x5Au8; total];
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut stream =
-            BufferedHttpStream::new(Arc::new(MemFetcher { data }), None, cancel).unwrap();
+    struct UnknownLenMemFetcher {
+        data: Vec<u8>,
+    }
 
-        let mut out = Vec::new();
-        stream.read_to_end(&mut out).unwrap();
+    impl RangeFetcher for UnknownLenMemFetcher {
+        fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)> {
+            let s = (start as usize).min(self.data.len());
+            let e = (end_inclusive as usize + 1).min(self.data.len());
+            Ok((self.data[s..e].to_vec(), None))
+        }
+    }
+
+    struct ChangingLenFetcher {
+        data: Vec<u8>,
+    }
+
+    impl RangeFetcher for ChangingLenFetcher {
+        fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)> {
+            let s = start as usize;
+            let e = (end_inclusive as usize + 1).min(self.data.len());
+            let reported = if start == 0 {
+                self.data.len() as u64
+            } else {
+                self.data.len() as u64 + 1024
+            };
+            Ok((self.data[s..e].to_vec(), Some(reported)))
+        }
+    }
+
+    #[test]
+    fn buffered_stream_respects_ram_budget_cap_without_truncating() {
+        let total = 20 * 1024 * 1024 + 1337;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 31) % 251) as u8).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut stream = BufferedHttpStream::new(
+            Arc::new(MemFetcher { data: data.clone() }),
+            Some(total as u64),
+            cancel,
+        )
+        .unwrap();
+
+        let mut out = Vec::with_capacity(total);
+        let mut chunk = [0u8; 64 * 1024];
+        let mut max_buffered = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            max_buffered = max_buffered.max(stream.buffered_bytes());
+        }
+        assert!(max_buffered <= MAX_BUFFERED_STREAM_BYTES);
         assert!(stream.buffered_bytes() <= MAX_BUFFERED_STREAM_BYTES);
-        assert_eq!(out.len(), MAX_BUFFERED_STREAM_BYTES);
+        assert_eq!(out.len(), data.len());
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn buffered_stream_20mib_unknown_length_and_backward_seek() {
+        let total = 20 * 1024 * 1024 + 511;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 17 + 3) % 247) as u8).collect();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut stream = BufferedHttpStream::new(
+            Arc::new(UnknownLenMemFetcher { data: data.clone() }),
+            None,
+            cancel,
+        )
+        .unwrap();
+
+        let mut out = Vec::with_capacity(total);
+        let mut chunk = [0u8; 64 * 1024];
+        let mut max_buffered = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+            max_buffered = max_buffered.max(stream.buffered_bytes());
+        }
+        assert!(max_buffered <= MAX_BUFFERED_STREAM_BYTES);
+        assert_eq!(out, data);
+
+        // Backward seek to start after window eviction must re-fetch accurately.
+        assert_eq!(stream.seek(SeekFrom::Start(0)).unwrap(), 0);
+        let mut head = [0u8; 1024];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(&head[..], &data[..1024]);
+    }
+
+    #[test]
+    fn paged_reader_20mib_known_and_unknown_length_respects_cache_budget() {
+        let total = 20 * 1024 * 1024 + 777;
+        let data: Vec<u8> = (0..total).map(|i| ((i * 13 + 7) % 253) as u8).collect();
+
+        for unknown_len in [false, true] {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut reader: Box<dyn ReadSeekMedia> = if unknown_len {
+                Box::new(
+                    PagedStreamReader::new(
+                        UnknownLenMemFetcher { data: data.clone() },
+                        None,
+                        cancel,
+                    )
+                    .unwrap(),
+                )
+            } else {
+                Box::new(
+                    PagedStreamReader::new(
+                        MemFetcher { data: data.clone() },
+                        Some(total as u64),
+                        cancel,
+                    )
+                    .unwrap(),
+                )
+            };
+
+            let mut out = Vec::with_capacity(total);
+            let mut buf = [0u8; 128 * 1024];
+            loop {
+                let n = reader.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+                assert!(reader.cached_bytes_count() <= MAX_CACHED_CHUNKS * CHUNK_SIZE);
+            }
+            assert_eq!(out, data);
+
+            let mid = (10 * 1024 * 1024 + 123) as u64;
+            assert_eq!(reader.seek(SeekFrom::Start(mid)).unwrap(), mid);
+            let mut slice = [0u8; 256];
+            reader.read_exact(&mut slice).unwrap();
+            assert_eq!(&slice[..], &data[mid as usize..mid as usize + 256]);
+        }
+    }
+
+    trait ReadSeekMedia: Read + Seek {
+        fn cached_bytes_count(&self) -> usize;
+    }
+
+    impl<F: RangeFetcher> ReadSeekMedia for PagedStreamReader<F> {
+        fn cached_bytes_count(&self) -> usize {
+            self.cached_bytes()
+        }
+    }
+
+    #[test]
+    fn stream_detects_representation_change() {
+        let total = CHUNK_SIZE * 3;
+        let data = vec![0x33u8; total];
+
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let mut reader =
+            PagedStreamReader::new(ChangingLenFetcher { data: data.clone() }, None, cancel1)
+                .unwrap();
+        reader.seek(SeekFrom::Start(CHUNK_SIZE as u64)).unwrap();
+        let mut buf = [0u8; 32];
+        assert!(reader.read(&mut buf).is_err());
+
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let mut stream =
+            BufferedHttpStream::new(Arc::new(ChangingLenFetcher { data }), None, cancel2).unwrap();
+        let mut out = Vec::new();
+        assert!(stream.read_to_end(&mut out).is_err());
     }
 }
