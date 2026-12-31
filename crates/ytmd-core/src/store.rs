@@ -51,6 +51,10 @@ impl PlayerStateStore {
         self.state.read().await.clone()
     }
 
+    pub fn blocking_get_state(&self) -> PlayerState {
+        self.state.blocking_read().clone()
+    }
+
     pub async fn near_end(&self, position: f64, lead: f64) -> bool {
         let state = self.state.read().await;
         state.video_details.as_ref().is_some_and(|v| {
