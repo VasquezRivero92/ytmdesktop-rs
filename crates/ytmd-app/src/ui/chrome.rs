@@ -39,7 +39,7 @@ pub fn controls(ui: &mut Ui, p: &ThemePalette) -> (f32, bool) {
             );
         }
         let stroke = Stroke::new(
-            1.2,
+            1.2_f32,
             if hot && i == 2 {
                 Color32::WHITE
             } else {

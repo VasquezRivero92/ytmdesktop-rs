@@ -84,12 +84,22 @@ $shaContent
 "@
     }
 
-    Write-Host "Publicando GitHub Release $tag en $Repo..." -ForegroundColor Cyan
-    gh release create $tag $setupExe $portableExe $shaFile $latestManifest `
+    Write-Host "Creando borrador de GitHub Release $tag en $Repo..." -ForegroundColor Cyan
+    gh release create $tag $shaFile $latestManifest `
         --repo $Repo `
         --title "$tag — YouTube Music Desktop (Windows)" `
         --notes $Notes `
-        --latest
+        --draft
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    foreach ($bin in @($setupExe, $portableExe)) {
+        Write-Host "Subiendo $(Split-Path -Leaf $bin)..." -ForegroundColor Cyan
+        gh release upload $tag $bin --repo $Repo --clobber
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+
+    Write-Host "Publicando Release $tag como Latest..." -ForegroundColor Cyan
+    gh release edit $tag --repo $Repo --draft=false --latest
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     Write-Host "Release $tag publicado correctamente." -ForegroundColor Green

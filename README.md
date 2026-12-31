@@ -13,14 +13,14 @@ Aplicación de escritorio **100% nativa en Rust** para YouTube Music — **sin E
 
 Descarga la última versión desde [GitHub Releases](https://github.com/VasquezRivero92/ytmdesktop-rs/releases/latest):
 
-- **`YoutubeMusicDesktop-Setup-4.0.2.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
-- **`ytmdesktop-4.0.2.exe`** — Ejecutable portable (sin instalación).
-- **`SHA256-4.0.2.txt`** — Sumas de verificación SHA-256 de los binarios.
+- **`YoutubeMusicDesktop-Setup-4.0.3.exe`** — Instalador nativo para Windows (solicita confirmación antes de instalar e incluye actualizaciones firmadas).
+- **`ytmdesktop-4.0.3.exe`** — Ejecutable portable (sin instalación).
+- **`SHA256-4.0.3.txt`** — Sumas de verificación SHA-256 de los binarios.
 
 Para verificar la integridad en PowerShell:
 
 ```powershell
-Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.2.exe -Algorithm SHA256
+Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.3.exe -Algorithm SHA256
 ```
 
 ---
@@ -38,6 +38,9 @@ Get-FileHash .\YoutubeMusicDesktop-Setup-4.0.2.exe -Algorithm SHA256
 ---
 
 ## Novedades de la serie 4.0
+
+### Versión 4.0.3
+- Corrección de advertencia de compatibilidad futura de Rust en la barra de título (`chrome.rs`, compilación sin advertencias) y mejora de estabilidad al subir binarios en `tools/publish-release.ps1`.
 
 ### Versión 4.0.2
 - **Actualizaciones firmadas vía GitHub Releases:** el cliente de actualizaciones ahora sigue redirecciones HTTPS (necesarias para descargar desde GitHub Releases) manteniendo la verificación criptográfica Ed25519 + SHA-256.
