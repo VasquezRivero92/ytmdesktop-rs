@@ -2652,4 +2652,45 @@ mod tests {
             let _ = all_tokens;
         }
     }
+
+    #[test]
+    fn chaos_100_cycles_rapid_open_seek_crossfade_gapless_and_shutdown() {
+        let mut sessions = SessionCoordinator::new();
+        let slot = GaplessSlot::new();
+        let mut recovery = RecoveryBackoff::new_ready();
+        let t0 = Instant::now();
+
+        for cycle in 0..100u64 {
+            let (gen, cancel) = sessions.begin_open();
+            let ctrl = test_decode_control(cancel.clone());
+            let sess = sessions.accept_ready(gen, ctrl.clone()).unwrap();
+            let prev = sessions.active.replace(sess);
+
+            // Simulate crossfade on outgoing branch + rapid seek + gapless clear.
+            let mut ramp = FadeRamp::new(Duration::from_secs(2), 48_000, 2, 0, false);
+            ramp.advance_from_samples(96_000, false);
+            assert!(ramp.gain() < 1.0);
+            ctrl.request_seek((cycle % 180) as f64);
+            slot.clear();
+
+            if let Some(old) = prev {
+                old.cancel();
+                assert!(old.control.cancel.load(Ordering::Acquire));
+            }
+
+            if cycle % 10 == 0 {
+                let now = t0 + Duration::from_secs(cycle);
+                recovery.mark_unavailable(now);
+                recovery.begin_recover();
+                recovery.mark_ready();
+                assert_eq!(recovery.state, AudioDeviceState::Ready);
+            }
+        }
+
+        sessions.bump_generation_and_cancel_all();
+        slot.clear();
+        assert!(sessions.opening.is_none());
+        assert!(sessions.active.is_none());
+        assert!(!slot.has_staged());
+    }
 }

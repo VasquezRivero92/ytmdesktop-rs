@@ -845,4 +845,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn canary_secrets_never_appear_in_serialized_config_json() {
+        let mut cfg = crate::AppConfig::default();
+        cfg.auth.youtube_cookie = Some("SAPISID=CANARY_COOKIE_001".to_string());
+        cfg.auth.oauth_access_token = Some("CANARY_OAUTH_ACCESS_002".to_string());
+        cfg.auth.oauth_refresh_token = Some("CANARY_OAUTH_REFRESH_003".to_string());
+        cfg.auth.oauth_client_secret = "CANARY_CLIENT_SECRET_004".to_string();
+        cfg.lastfm.api_secret = "CANARY_LASTFM_SECRET_005".to_string();
+        cfg.lastfm.session_key = Some("CANARY_LASTFM_SESSION_006".to_string());
+        cfg.listenbrainz.user_token = "CANARY_LB_TOKEN_007".to_string();
+        cfg.integrations
+            .companion_auth_tokens
+            .push(crate::CompanionAuthToken {
+                id: "1".to_string(),
+                app_id: "remote".to_string(),
+                app_name: "Remote".to_string(),
+                token: "CANARY_COMPANION_TOKEN_008".to_string(),
+            });
+
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        for canary in [
+            "CANARY_COOKIE_001",
+            "CANARY_OAUTH_ACCESS_002",
+            "CANARY_OAUTH_REFRESH_003",
+            "CANARY_CLIENT_SECRET_004",
+            "CANARY_LASTFM_SECRET_005",
+            "CANARY_LASTFM_SESSION_006",
+            "CANARY_LB_TOKEN_007",
+            "CANARY_COMPANION_TOKEN_008",
+        ] {
+            assert!(
+                !json.contains(canary),
+                "canary secret leaked into serialized config: {canary}"
+            );
+        }
+    }
 }

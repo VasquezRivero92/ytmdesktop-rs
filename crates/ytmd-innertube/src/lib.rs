@@ -1822,4 +1822,20 @@ mod prefetch_tests {
         let (tok, _) = client.get_valid_access_token().await.unwrap().unwrap();
         assert_eq!(tok, "active_b");
     }
+
+    #[test]
+    fn canary_secrets_are_redacted_from_error_strings() {
+        let canary_access = "ya29.CANARY_ACCESS_TOKEN_XYZ987";
+        let canary_refresh = "1//CANARY_REFRESH_TOKEN_ABC654";
+        let canary_url =
+            "https://rr1---sn.googlevideo.com/videoplayback?expire=999&sig=CANARY_SIG_123";
+        let raw = format!(
+            "Failed request to {canary_url} with token {canary_access} and refresh {canary_refresh}"
+        );
+        let redacted = redact_sensitive(&raw);
+        assert!(!redacted.contains("CANARY_ACCESS_TOKEN_XYZ987"));
+        assert!(!redacted.contains("CANARY_REFRESH_TOKEN_ABC654"));
+        assert!(!redacted.contains("CANARY_SIG_123"));
+        assert!(redacted.contains("https://rr1---sn.googlevideo.com/videoplayback?<redacted>"));
+    }
 }
