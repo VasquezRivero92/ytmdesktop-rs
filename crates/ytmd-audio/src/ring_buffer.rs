@@ -189,4 +189,34 @@ mod tests {
 
         producer_handle.join().unwrap();
     }
+
+    #[test]
+    fn ring_buffer_stress_wrap_and_clear_100k_samples() {
+        let (mut prod, mut cons) = pcm_ring_buffer(512);
+        let total = 100_000usize;
+        let mut produced = 0usize;
+        let mut consumed = 0usize;
+        let mut buf = [0.0_f32; 73];
+
+        while consumed < total {
+            while produced < total {
+                let to_push = (total - produced).min(61);
+                let chunk: Vec<f32> = (0..to_push).map(|i| (produced + i) as f32).collect();
+                let pushed = prod.push_slice(&chunk);
+                produced += pushed;
+                if pushed == 0 {
+                    break;
+                }
+            }
+            let popped = cons.pop_slice(&mut buf);
+            for &v in &buf[..popped] {
+                assert_eq!(v, consumed as f32);
+                consumed += 1;
+            }
+        }
+        assert_eq!(cons.pop_slice(&mut buf), 0);
+        assert_eq!(prod.push_slice(&[1.0, 2.0, 3.0]), 3);
+        cons.clear();
+        assert_eq!(cons.pop_slice(&mut buf), 0);
+    }
 }

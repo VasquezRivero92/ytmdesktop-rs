@@ -1213,4 +1213,42 @@ mod tests {
             Some(LikeStatus::Dislike)
         );
     }
+
+    #[test]
+    fn parser_fuzz_corpus_handles_malformed_deep_and_extreme_json_without_panic() {
+        let corpus = [
+            json!(null),
+            json!(true),
+            json!(1234567890123456789_u64),
+            json!(-99999999999999_i64),
+            json!(""),
+            json!("🦀🚀\u{0000}\u{FFFF}"),
+            json!([]),
+            json!({}),
+            json!({"contents": null, "streamingData": {"adaptiveFormats": "wrong_type"}}),
+            json!({"streamingData": {"adaptiveFormats": [{"mimeType": "audio/mp4", "bitrate": -1, "url": null}]}}),
+            json!({"header": {"musicDetailHeaderRenderer": {"title": {"runs": []}}}}),
+        ];
+
+        for v in &corpus {
+            let _ = parse_search_results(v);
+            let _ = parse_home_shelves(v);
+            let _ = parse_watch_next(v, Some("vid"));
+            let _ = parse_account_info(v);
+            let _ = parse_playlist_or_album("VL123", v);
+            let _ = parse_lyrics(v);
+            let _ = pick_audio_stream_candidates(v);
+            let _ = parse_watch_like_status(v, Some("vid"));
+        }
+
+        // Deeply nested object (within serde_json recursion limit) must not panic.
+        let mut deep = json!({"videoId": "deep_v"});
+        for _ in 0..48 {
+            deep = json!({ "contents": [deep] });
+        }
+        let _ = parse_search_results(&deep);
+        let _ = parse_home_shelves(&deep);
+        let _ = parse_watch_next(&deep, Some("vid"));
+        let _ = parse_playlist_or_album("VL123", &deep);
+    }
 }

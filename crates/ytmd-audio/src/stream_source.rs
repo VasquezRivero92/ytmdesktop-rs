@@ -1378,4 +1378,25 @@ mod tests {
         let mut out = Vec::new();
         assert!(stream.read_to_end(&mut out).is_err());
     }
+
+    #[test]
+    fn content_range_parser_adversarial_corpus_never_panics() {
+        let bad_headers = [
+            "",
+            "bytes",
+            "items 0-10/20",
+            "bytes -1-10/20",
+            "bytes 10-5/20",
+            "bytes 0-20/20",
+            "bytes 0-18446744073709551616/*",
+            "bytes 18446744073709551615-18446744073709551615/18446744073709551615",
+            "bytes */not_a_number",
+            "bytes \0/\0",
+        ];
+        for h in bad_headers {
+            assert!(parse_content_range(h).is_err(), "expected err for {h:?}");
+        }
+        assert!(parse_content_range("bytes */0").is_ok());
+        assert!(parse_content_range("bytes 0-0/1").is_ok());
+    }
 }

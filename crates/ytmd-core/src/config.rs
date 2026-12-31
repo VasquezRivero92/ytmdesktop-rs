@@ -643,3 +643,33 @@ fn corrupt_config_recovers_from_backup_when_available() {
     assert!(outcome.quarantined_path.is_some());
     assert_eq!(outcome.config.state.volume, 42);
 }
+
+#[test]
+fn config_loader_forward_compat_unknown_fields_and_corrupt_corpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.json");
+
+    // Forward-compatibility: unknown future fields should be ignored cleanly.
+    std::fs::write(
+        &cfg_path,
+        r#"{"state":{"volume":63},"futureFeature":{"nested":[1,2,3]}}"#,
+    )
+    .unwrap();
+    let outcome = AppConfig::load_from_path_with_recovery(&cfg_path);
+    assert!(outcome.warning.is_none());
+    assert_eq!(outcome.config.state.volume, 63);
+
+    // Corrupt corpus must never panic.
+    for bad in [
+        "{truncated",
+        "\0\0\0",
+        "[1,2,3]",
+        "\"str\"",
+        "{\"state\":\"wrong\"}",
+    ] {
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(&bad_path, bad).unwrap();
+        let res = AppConfig::load_from_path_with_recovery(&bad_path);
+        assert!(res.warning.is_some(), "expected warning for {bad:?}");
+    }
+}
