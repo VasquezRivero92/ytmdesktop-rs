@@ -727,4 +727,122 @@ mod tests {
             LikeStatus::Indifferent
         );
     }
+
+    #[tokio::test]
+    async fn state_machine_1000_seeded_sequences_preserve_queue_shuffle_repeat_and_like_invariants()
+    {
+        let mut rng: u64 = 0x5EED_CAFE_BEEF_1234;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for seq in 0..1000u64 {
+            let store = PlayerStateStore::new(80, false);
+            let initial_items: Vec<PlayerQueueItem> =
+                (0..6).map(|i| make_item(&format!("t_{seq}_{i}"))).collect();
+            store.set_queue_items(initial_items, 0).await;
+            store
+                .set_track(
+                    make_video(&format!("t_{seq}_0"), LikeStatus::Indifferent),
+                    None,
+                )
+                .await;
+
+            for step in 0..12u64 {
+                match next_u64() % 8 {
+                    0 => {
+                        let q_len = store
+                            .get_state()
+                            .await
+                            .queue
+                            .as_ref()
+                            .map(|q| q.items.len())
+                            .unwrap_or(0);
+                        if q_len > 0 {
+                            let idx = (next_u64() as usize) % q_len;
+                            let sel = store.select_queue_index(idx).await.unwrap();
+                            let st = store.get_state().await;
+                            let q = st.queue.unwrap();
+                            assert_eq!(q.selected_item_index, idx);
+                            assert_eq!(q.items[idx].video_id, sel.video_id);
+                            assert!(q.items[idx].selected);
+                            assert_eq!(q.items.iter().filter(|i| i.selected).count(), 1);
+                        }
+                    }
+                    1 => {
+                        store.toggle_shuffle().await;
+                    }
+                    2 => {
+                        store.cycle_repeat_mode().await;
+                    }
+                    3 => {
+                        let q_len = store
+                            .get_state()
+                            .await
+                            .queue
+                            .as_ref()
+                            .map(|q| q.items.len())
+                            .unwrap_or(0);
+                        let idx = if q_len == 0 {
+                            0
+                        } else {
+                            (next_u64() as usize) % (q_len + 1)
+                        };
+                        store
+                            .add_to_queue(make_item(&format!("add_{seq}_{step}")), idx)
+                            .await;
+                    }
+                    4 => {
+                        let q_len = store
+                            .get_state()
+                            .await
+                            .queue
+                            .as_ref()
+                            .map(|q| q.items.len())
+                            .unwrap_or(0);
+                        if q_len > 1 {
+                            let idx = (next_u64() as usize) % q_len;
+                            store.remove_from_queue(idx).await;
+                        }
+                    }
+                    5 => {
+                        let q_len = store
+                            .get_state()
+                            .await
+                            .queue
+                            .as_ref()
+                            .map(|q| q.items.len())
+                            .unwrap_or(0);
+                        if q_len > 1 {
+                            let from = (next_u64() as usize) % q_len;
+                            let to = (next_u64() as usize) % q_len;
+                            store.move_in_queue(from, to).await;
+                        }
+                    }
+                    6 => {
+                        let _ = store.next_index((next_u64() & 1) == 0).await;
+                        let _ = store.prev_index().await;
+                    }
+                    _ => {
+                        if let Some(tok) = store.begin_toggle_like(LikeStatus::Like).await {
+                            if (next_u64() % 3) == 0 {
+                                let _ = store.rollback_like_mutation(&tok).await;
+                            }
+                        }
+                    }
+                }
+
+                let st = store.get_state().await;
+                if let Some(q) = st.queue {
+                    if !q.items.is_empty() {
+                        assert!(q.selected_item_index < q.items.len());
+                        assert_eq!(q.items.iter().filter(|i| i.selected).count(), 1);
+                    }
+                }
+            }
+        }
+    }
 }

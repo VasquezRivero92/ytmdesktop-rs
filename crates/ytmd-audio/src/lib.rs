@@ -2563,4 +2563,93 @@ mod tests {
             Ok(CriticalAudioCommand::Shutdown)
         ));
     }
+
+    #[test]
+    fn session_coordinator_1000_seeded_sequences_never_leak_or_prematurely_cancel() {
+        let mut rng: u64 = 0xA110_C0DE_9876_5432;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        for _seq in 0..1000 {
+            let mut sessions = SessionCoordinator::new();
+            let mut opening_tokens: Vec<(u64, Arc<AtomicBool>)> = Vec::new();
+            let mut all_tokens: Vec<Arc<AtomicBool>> = Vec::new();
+            let mut fading_tokens: Vec<Arc<AtomicBool>> = Vec::new();
+
+            for _step in 0..20 {
+                match next_u64() % 6 {
+                    0 => {
+                        let (gen, cancel) = sessions.begin_open();
+                        // All unpromoted opening tokens must now be cancelled.
+                        for (old_gen, old_tok) in opening_tokens.drain(..) {
+                            if old_gen < gen {
+                                assert!(old_tok.load(Ordering::Acquire));
+                            }
+                        }
+                        opening_tokens.push((gen, cancel.clone()));
+                        all_tokens.push(cancel);
+                    }
+                    1 => {
+                        if let Some((gen, tok)) = opening_tokens.pop() {
+                            if let Some(sess) =
+                                sessions.accept_ready(gen, test_decode_control(tok.clone()))
+                            {
+                                // Moving previous active to fading must not cancel it.
+                                if let Some(prev) = sessions.active.take() {
+                                    assert!(!prev.control.cancel.load(Ordering::Acquire));
+                                    fading_tokens.push(prev.control.cancel.clone());
+                                }
+                                sessions.active = Some(sess);
+                                assert!(!tok.load(Ordering::Acquire));
+                            }
+                        }
+                    }
+                    2 => {
+                        // Stale Ready from an old generation must be cancelled immediately.
+                        if sessions.generation > 1 {
+                            let stale_tok = Arc::new(AtomicBool::new(false));
+                            assert!(sessions
+                                .accept_ready(
+                                    sessions.generation - 1,
+                                    test_decode_control(stale_tok.clone()),
+                                )
+                                .is_none());
+                            assert!(stale_tok.load(Ordering::Acquire));
+                        }
+                    }
+                    3 => {
+                        if let Some((gen, _)) = opening_tokens.pop() {
+                            let _ = sessions.mark_open_failed(gen);
+                        }
+                    }
+                    4 => {
+                        if let Some(tok) = fading_tokens.pop() {
+                            tok.store(true, Ordering::Release);
+                        }
+                    }
+                    _ => {
+                        sessions.bump_generation_and_cancel_all();
+                        for tok in fading_tokens.drain(..) {
+                            tok.store(true, Ordering::Release);
+                        }
+                    }
+                }
+            }
+
+            sessions.bump_generation_and_cancel_all();
+            for tok in fading_tokens {
+                tok.store(true, Ordering::Release);
+            }
+            for (_, tok) in opening_tokens {
+                assert!(tok.load(Ordering::Acquire));
+            }
+            assert!(sessions.opening.is_none());
+            assert!(sessions.active.is_none());
+            let _ = all_tokens;
+        }
+    }
 }
