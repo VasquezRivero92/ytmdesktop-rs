@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "ytmd-installer"
-version = "4.0.9"
+version = "4.0.10"
 dependencies = [
  "windows",
  "winres",

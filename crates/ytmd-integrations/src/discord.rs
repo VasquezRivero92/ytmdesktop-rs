@@ -4,8 +4,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 use ytmd_core::{PlayerEvent, PlayerState, PlayerStateStore, VideoDetails, VideoState};
 
-const DISCORD_CLIENT_ID: &str = "1143202598460076053";
-const FALLBACK_ASSET_KEY: &str = "ytmd-logo";
+const DISCORD_CLIENT_ID: &str = "463151177836658699";
 const DISCORD_MAX_STR_BYTES: usize = 128;
 const DISCORD_MAX_IMAGE_BYTES: usize = 256;
 const SEEK_DRIFT_THRESHOLD_SECS: i64 = 3;
@@ -20,7 +19,7 @@ struct SentActivity {
     title: String,
     author: String,
     album: Option<String>,
-    thumb_url: String,
+    thumb_url: Option<String>,
     duration_seconds: u64,
     track_state: VideoState,
     start_epoch_secs: i64,
@@ -227,7 +226,7 @@ fn sync_activity(
         return Ok(());
     }
 
-    update_discord_activity(client, video, start, &thumb_url)?;
+    update_discord_activity(client, video, start, thumb_url.as_deref())?;
     *last_sent = Some(candidate);
     *last_cleared = false;
     *last_rpc_at = Instant::now();
@@ -258,26 +257,35 @@ fn update_discord_activity(
     client: &mut DiscordIpcClient,
     video: &VideoDetails,
     start: i64,
-    thumb_url: &str,
+    thumb_url: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let details = sanitize_discord_text(&video.title, "YouTube Music");
     let state_text = sanitize_discord_text(&video.author, "YouTube Music");
 
-    let mut assets = activity::Assets::new()
-        .large_image(thumb_url)
-        .small_image("play-border")
-        .small_text("YouTube Music");
+    let mut assets = activity::Assets::new();
+    let mut has_assets = false;
+    if let Some(url) = thumb_url {
+        assets = assets.large_image(url);
+        has_assets = true;
+    }
 
     if let Some(ref album) = video.album {
         let trimmed = album.trim();
         if trimmed.len() >= 2 {
             let album_text = sanitize_discord_text(trimmed, "YouTube Music");
             assets = assets.large_text(&album_text);
-            return send_activity(client, video, &details, &state_text, start, assets);
+            return send_activity(client, video, &details, &state_text, start, Some(assets));
         }
     }
 
-    send_activity(client, video, &details, &state_text, start, assets)
+    send_activity(
+        client,
+        video,
+        &details,
+        &state_text,
+        start,
+        has_assets.then_some(assets),
+    )
 }
 
 fn send_activity(
@@ -286,14 +294,17 @@ fn send_activity(
     details: &str,
     state_text: &str,
     start: i64,
-    assets: activity::Assets<'_>,
+    assets: Option<activity::Assets<'_>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let watch_url = format!("https://music.youtube.com/watch?v={}", video.id);
     let mut act = activity::Activity::new()
         .details(details)
         .state(state_text)
-        .activity_type(activity::ActivityType::Listening)
-        .assets(assets);
+        .activity_type(activity::ActivityType::Listening);
+
+    if let Some(a) = assets {
+        act = act.assets(a);
+    }
 
     if video.duration_seconds > 0 && !video.is_live {
         let end = start + video.duration_seconds as i64;
@@ -314,14 +325,14 @@ fn send_activity(
 }
 
 /// Resolves a Discord-compatible cover art URL (<= 256 bytes, clean HTTPS).
-/// Falls back to `https://i.ytimg.com/vi/<id>/hqdefault.jpg` instead of the app logo
-/// whenever thumbnails are missing, too long, or signed with `?sqp=...`.
-fn resolve_discord_thumbnail(video: &VideoDetails) -> String {
+/// Falls back to `https://i.ytimg.com/vi/<id>/hqdefault.jpg` whenever thumbnails
+/// are missing, too long, or signed with `?sqp=...`.
+fn resolve_discord_thumbnail(video: &VideoDetails) -> Option<String> {
     let ytimg_fallback = |id: &str| {
         if id.is_empty() {
-            FALLBACK_ASSET_KEY.to_string()
+            None
         } else {
-            format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg")
+            Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
         }
     };
 
@@ -346,7 +357,7 @@ fn resolve_discord_thumbnail(video: &VideoDetails) -> String {
     }
 
     if normalized.len() <= DISCORD_MAX_IMAGE_BYTES {
-        normalized
+        Some(normalized)
     } else {
         ytimg_fallback(&video.id)
     }
@@ -405,7 +416,7 @@ mod tests {
                 height: 544,
             }],
         );
-        assert_eq!(resolve_discord_thumbnail(&v), url);
+        assert_eq!(resolve_discord_thumbnail(&v).as_deref(), Some(url));
     }
 
     #[test]
@@ -419,8 +430,8 @@ mod tests {
             }],
         );
         assert_eq!(
-            resolve_discord_thumbnail(&v),
-            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+            resolve_discord_thumbnail(&v).as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
         );
     }
 
@@ -428,8 +439,8 @@ mod tests {
     fn thumbnail_falls_back_to_hqdefault_when_empty_or_too_long() {
         let v_empty = sample_video("abc123XYZ00", vec![]);
         assert_eq!(
-            resolve_discord_thumbnail(&v_empty),
-            "https://i.ytimg.com/vi/abc123XYZ00/hqdefault.jpg"
+            resolve_discord_thumbnail(&v_empty).as_deref(),
+            Some("https://i.ytimg.com/vi/abc123XYZ00/hqdefault.jpg")
         );
 
         let long_url = format!("https://lh3.googleusercontent.com/{}", "a".repeat(260));
@@ -442,8 +453,8 @@ mod tests {
             }],
         );
         assert_eq!(
-            resolve_discord_thumbnail(&v_long),
-            "https://i.ytimg.com/vi/abc123XYZ00/hqdefault.jpg"
+            resolve_discord_thumbnail(&v_long).as_deref(),
+            Some("https://i.ytimg.com/vi/abc123XYZ00/hqdefault.jpg")
         );
     }
 
@@ -464,7 +475,7 @@ mod tests {
             title: "Song 1".into(),
             author: "Artist".into(),
             album: None,
-            thumb_url: "https://i.ytimg.com/vi/id1/hqdefault.jpg".into(),
+            thumb_url: Some("https://i.ytimg.com/vi/id1/hqdefault.jpg".into()),
             duration_seconds: 200,
             track_state: VideoState::Playing,
             start_epoch_secs: 1000,
