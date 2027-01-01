@@ -316,7 +316,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut cache = ImageCache::new(tokio::runtime::Handle::current(), None);
         for i in 0..26 {
-            let img = ColorImage::new([512, 512], Color32::RED);
+            let img = ColorImage::filled([512, 512], Color32::RED);
             cache
                 .tx
                 .send((i.to_string(), Some((img, Color32::RED))))

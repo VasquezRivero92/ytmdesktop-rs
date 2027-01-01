@@ -1518,6 +1518,10 @@ pub fn render_settings(
                                     .color(palette.text_tertiary)
                                     .size(12.0),
                                 );
+                                ui.add_space(8.0);
+                                ui.collapsing("Licencias de tipografías y certificados", |ui| {
+                                    ui.label(include_str!("../../../../THIRD-PARTY-NOTICES.txt"));
+                                });
                             });
                         }
                     });

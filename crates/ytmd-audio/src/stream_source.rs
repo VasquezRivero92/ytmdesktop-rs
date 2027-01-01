@@ -187,55 +187,87 @@ fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn read_bounded_exact(mut reader: impl Read, expected: u64, limit: u64) -> Result<Vec<u8>> {
+async fn read_bounded_exact(
+    mut reader: reqwest::Response,
+    expected: u64,
+    limit: u64,
+) -> Result<Vec<u8>> {
     if expected > limit {
         return Err(StreamFetchError::PayloadTooLarge { limit }.into());
     }
     let cap = usize::try_from(expected).map_err(|_| StreamFetchError::PayloadTooLarge { limit })?;
     let mut buf = Vec::with_capacity(cap);
-    reader
-        .by_ref()
-        .take(expected + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| StreamFetchError::Network(e.to_string()))?;
-    let got = buf.len() as u64;
-    if got > expected {
-        return Err(StreamFetchError::PayloadTooLarge { limit: expected }.into());
+    while let Some(chunk) = reader
+        .chunk()
+        .await
+        .map_err(|e| StreamFetchError::Network(e.without_url().to_string()))?
+    {
+        if chunk.len() > cap - buf.len() {
+            return Err(StreamFetchError::PayloadTooLarge { limit: expected }.into());
+        }
+        buf.extend_from_slice(&chunk);
     }
+    let got = buf.len() as u64;
     if got < expected {
         return Err(StreamFetchError::TruncatedBody { expected, got }.into());
     }
     Ok(buf)
 }
 
-fn shared_blocking_client() -> Result<reqwest::blocking::Client> {
-    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-    if let Some(c) = CLIENT.get() {
-        return Ok(c.clone());
-    }
-    let built = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(2)
-        .build()?;
-    let _ = CLIENT.set(built.clone());
-    Ok(CLIENT.get().cloned().unwrap_or(built))
+// Range reads originate on synchronous decoder/proxy workers. One shared
+// reactor lets each worker drop an in-flight request without orphaning a thread.
+struct RangeTransport {
+    runtime: tokio::runtime::Runtime,
+    client: reqwest::Client,
+}
+
+fn shared_transport() -> Result<&'static RangeTransport> {
+    static TRANSPORT: OnceLock<Result<RangeTransport, String>> = OnceLock::new();
+    TRANSPORT
+        .get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("ytmd-range-io")
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())?;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .pool_max_idle_per_host(2)
+                .build()
+                .map_err(|e| e.to_string())?;
+            Ok(RangeTransport { runtime, client })
+        })
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))
 }
 
 pub trait RangeFetcher: Send + Sync {
     fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)>;
+
+    fn fetch_until(
+        &self,
+        start: u64,
+        end: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, Option<u64>)> {
+        if cancelled() {
+            return Err(StreamFetchError::Cancelled.into());
+        }
+        self.fetch_range(start, end)
+    }
 }
 
 pub struct HttpRangeFetcher {
-    client: reqwest::blocking::Client,
+    transport: &'static RangeTransport,
     url: String,
     user_agent: String,
 }
 
 impl HttpRangeFetcher {
     pub fn new(url: String, user_agent: String) -> Result<Self> {
-        let client = shared_blocking_client()?;
         Ok(Self {
-            client,
+            transport: shared_transport()?,
             url,
             user_agent,
         })
@@ -243,7 +275,32 @@ impl HttpRangeFetcher {
 }
 
 impl RangeFetcher for HttpRangeFetcher {
-    fn fetch_range(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)> {
+    fn fetch_range(&self, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>)> {
+        self.fetch_until(start, end, &|| false)
+    }
+
+    fn fetch_until(
+        &self,
+        start: u64,
+        end: u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<u8>, Option<u64>)> {
+        self.transport.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = async {
+                    while !cancelled() {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } => Err(StreamFetchError::Cancelled.into()),
+                result = self.request(start, end) => result,
+            }
+        })
+    }
+}
+
+impl HttpRangeFetcher {
+    async fn request(&self, start: u64, end_inclusive: u64) -> Result<(Vec<u8>, Option<u64>)> {
         let requested_len = end_inclusive
             .checked_sub(start)
             .and_then(|d| d.checked_add(1))
@@ -265,11 +322,13 @@ impl RangeFetcher for HttpRangeFetcher {
             self.user_agent.as_str()
         };
         let resp = self
+            .transport
             .client
             .get(&self.url)
             .header(RANGE, range_header)
             .header(USER_AGENT, ua)
             .send()
+            .await
             .map_err(|e| {
                 StreamFetchError::Network(format!(
                     "{} ({})",
@@ -334,7 +393,7 @@ impl RangeFetcher for HttpRangeFetcher {
                 return Err(StreamFetchError::MalformedContentRange(cr_raw.to_string()).into());
             }
             let expected = cr_end - cr_start + 1;
-            let bytes = read_bounded_exact(resp, expected, MAX_RANGE_RESPONSE_BYTES)?;
+            let bytes = read_bounded_exact(resp, expected, MAX_RANGE_RESPONSE_BYTES).await?;
             return Ok((bytes, total));
         }
 
@@ -351,7 +410,7 @@ impl RangeFetcher for HttpRangeFetcher {
                     limit: requested_len.min(MAX_RANGE_RESPONSE_BYTES),
                 })?;
             let max_allowed = requested_len.min(MAX_RANGE_RESPONSE_BYTES);
-            let bytes = read_bounded_exact(resp, cl, max_allowed)?;
+            let bytes = read_bounded_exact(resp, cl, max_allowed).await?;
             return Ok((bytes, Some(cl)));
         }
 
@@ -403,7 +462,8 @@ impl BufferedHttpStream {
         }
         let fetcher_dyn: Arc<dyn RangeFetcher> = fetcher;
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
-        let (mut first_chunk, detected_len) = fetcher_dyn.fetch_range(0, first_end)?;
+        let (mut first_chunk, detected_len) =
+            fetcher_dyn.fetch_until(0, first_end, &|| cancel.load(Ordering::Acquire))?;
         let total_len = detected_len.or(known_len);
         let first_len = first_chunk.len() as u64;
         let already_done =
@@ -575,7 +635,7 @@ fn prefetch_loop(
                 cvar.notify_all();
                 return;
             }
-            match fetcher.fetch_range(offset, end) {
+            match fetcher.fetch_until(offset, end, &|| cancel.load(Ordering::Acquire)) {
                 Ok(res) => {
                     fetched = Some(res);
                     break;
@@ -792,7 +852,8 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
             return Err(anyhow!("Stream cancelled before initial fetch"));
         }
         let first_end = (CHUNK_SIZE as u64).saturating_sub(1);
-        let (first_chunk, detected_len) = fetcher.fetch_range(0, first_end)?;
+        let (first_chunk, detected_len) =
+            fetcher.fetch_until(0, first_end, &|| cancel.load(Ordering::Acquire))?;
         let total_len = detected_len.or(known_len);
         let eof_pos = if first_chunk.len() < CHUNK_SIZE {
             Some(first_chunk.len() as u64)
@@ -848,7 +909,10 @@ impl<F: RangeFetcher> PagedStreamReader<F> {
                         "Stream cancelled",
                     ));
                 }
-                match self.fetcher.fetch_range(start, end) {
+                match self
+                    .fetcher
+                    .fetch_until(start, end, &|| self.cancel.load(Ordering::Acquire))
+                {
                     Ok(res) => {
                         fetched = Some(res);
                         break;
@@ -1237,6 +1301,51 @@ mod tests {
                 self.data.len() as u64 + 1024
             };
             Ok((self.data[s..e].to_vec(), Some(reported)))
+        }
+    }
+
+    #[test]
+    fn buffered_stream_100_mib_preserves_bytes_with_bounded_window() {
+        const LEN: u64 = 100 * 1024 * 1024 + 137;
+        struct GeneratedRange;
+        impl RangeFetcher for GeneratedRange {
+            fn fetch_range(&self, start: u64, end: u64) -> Result<(Vec<u8>, Option<u64>)> {
+                let data = (start..end.saturating_add(1).min(LEN))
+                    .map(|i| (i % 251) as u8)
+                    .collect();
+                Ok((data, Some(LEN)))
+            }
+        }
+
+        let mut stream = BufferedHttpStream::new(
+            Arc::new(GeneratedRange),
+            Some(LEN),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let mut offset = 0u64;
+        let mut chunk = vec![0; 65521];
+        loop {
+            let n = stream.read(&mut chunk).unwrap();
+            assert!(stream.buffered_bytes() <= MAX_BUFFERED_STREAM_BYTES);
+            if n == 0 {
+                break;
+            }
+            assert!(chunk[..n]
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == ((offset + i as u64) % 251) as u8));
+            offset += n as u64;
+        }
+        assert_eq!(offset, LEN);
+        for pos in [0, LEN / 2, LEN - 123] {
+            stream.seek(SeekFrom::Start(pos)).unwrap();
+            stream.read_exact(&mut chunk[..123]).unwrap();
+            assert!(chunk[..123]
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == ((pos + i as u64) % 251) as u8));
+            assert!(stream.buffered_bytes() <= MAX_BUFFERED_STREAM_BYTES);
         }
     }
 

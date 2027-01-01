@@ -207,13 +207,8 @@ async fn offline_layouts() {
                 |ctx| app.render(ctx),
             );
             for (id, delta) in output.textures_delta.set {
-                let img = match delta.image {
-                    egui::ImageData::Color(img) => (*img).clone(),
-                    egui::ImageData::Font(f) => ColorImage {
-                        size: f.size,
-                        pixels: f.srgba_pixels(None).collect(),
-                    },
-                };
+                let egui::ImageData::Color(img) = delta.image;
+                let img = (*img).clone();
                 if let Some([x, y]) = delta.pos {
                     let target: &mut ColorImage = textures.get_mut(&id).unwrap();
                     for j in 0..img.height() {

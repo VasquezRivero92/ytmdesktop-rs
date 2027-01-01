@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub struct GaplessQueued {
+    pub token: ytmd_core::store::GaplessToken,
     pub generation: u64,
     pub video_id: String,
     pub source: PcmStreamSource,
@@ -12,6 +13,9 @@ pub struct GaplessQueued {
 }
 
 pub struct GaplessTransition {
+    // Keep the old ring alive until the engine worker drains the notification.
+    retired: PcmStreamSource,
+    pub token: ytmd_core::store::GaplessToken,
     pub generation: u64,
     pub video_id: String,
     pub control: Arc<DecodeControl>,
@@ -90,6 +94,14 @@ impl GaplessChainSource {
         }
     }
 
+    pub fn with_dsp(self, shared: crate::dsp::SharedDsp) -> crate::dsp::DspSource<Self> {
+        crate::dsp::DspSource::new(self, shared).with_underrun_check(Self::is_starved)
+    }
+
+    fn is_starved(&self) -> bool {
+        self.current.is_starved()
+    }
+
     fn try_advance_next(&mut self) -> bool {
         let Some(queued) = self
             .next_slot
@@ -97,13 +109,31 @@ impl GaplessChainSource {
         else {
             return false;
         };
-        self.current = queued.source;
+        if !queued.source.has_buffered_frame()
+            || !queued.token.is_current()
+            || queued.generation != queued.token.generation
+            || queued
+                .control
+                .cancel
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            queued.control.cancel();
+            return false;
+        }
+        let retired = std::mem::replace(&mut self.current, queued.source);
         if let Some(ref tx) = self.transition_tx {
-            let _ = tx.try_send(GaplessTransition {
+            if let Err(err) = tx.try_send(GaplessTransition {
+                retired,
+                token: queued.token,
                 generation: queued.generation,
                 video_id: queued.video_id,
                 control: queued.control,
-            });
+            }) {
+                let rejected = err.into_inner();
+                rejected.control.cancel();
+                self.current = rejected.retired;
+                return false;
+            }
         }
         true
     }
@@ -145,7 +175,7 @@ impl Source for GaplessChainSource {
 mod tests {
     use super::*;
     use crate::ring_buffer::pcm_ring_buffer;
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
 
     fn make_test_source(
@@ -157,13 +187,12 @@ mod tests {
         let pushed = prod.push_slice(samples);
         assert_eq!(pushed, samples.len());
         let active = Arc::new(AtomicBool::new(false));
-        let flush = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(crate::decoder::SeekSignal::default());
         let played = Arc::new(AtomicU64::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
         let control = Arc::new(DecodeControl {
             cancel: Arc::new(AtomicBool::new(false)),
-            flush: flush.clone(),
-            seek_ms: Arc::new(AtomicI64::new(-1)),
+            seek: seek.clone(),
             seek_base_ms: Arc::new(AtomicU64::new(0)),
             played_samples: played.clone(),
             underrun_samples: underruns.clone(),
@@ -173,8 +202,125 @@ mod tests {
             eof_reached: Arc::new(AtomicBool::new(true)),
             decode_error: Arc::new(Mutex::new(None)),
         });
-        let source = PcmStreamSource::new(cons, channels, rate, active, flush, played, underruns);
+        let source = PcmStreamSource::new(cons, channels, rate, active, seek, played, underruns);
         (source, control)
+    }
+
+    fn queue_item(id: &str, title: &str) -> ytmd_core::PlayerQueueItem {
+        ytmd_core::PlayerQueueItem {
+            video_id: id.into(),
+            title: title.into(),
+            author: "test".into(),
+            duration: "0:01".into(),
+            duration_seconds: 1,
+            selected: false,
+            thumbnails: vec![],
+            album: None,
+            album_id: None,
+            channel_id: None,
+            counterparts: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gapless_duplicates_match_pcm_to_one_atomic_playback_snapshot() {
+        use ytmd_core::{PlayerEvent, PlayerStateStore, VideoState};
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_queue_items(
+                vec![
+                    queue_item("A", "first"),
+                    queue_item("B", "middle"),
+                    queue_item("A", "last"),
+                ],
+                1,
+            )
+            .await;
+        store.set_progress(0.8).await;
+        store.set_track_state(VideoState::Playing).await;
+        let before = store.playback_generation();
+        let token = store.gapless_token(9, 2, store.queue_revision(), Default::default(), 0);
+        let (current, _) = make_test_source(&[0.25, -0.25], 48_000, 2);
+        let (next, control) = make_test_source(&[0.5, -0.5], 48_000, 2);
+        let slot = GaplessSlot::new();
+        let (tx, rx) = channel::bounded(1);
+        slot.stage(GaplessQueued {
+            generation: 9,
+            token,
+            video_id: "A".into(),
+            source: next,
+            control,
+        });
+        let mut chain = GaplessChainSource::new(current, slot, Some(tx));
+        assert_eq!(chain.by_ref().take(2).collect::<Vec<_>>(), [0.25, -0.25]);
+        assert!(rx.is_empty());
+        assert_eq!(chain.collect::<Vec<_>>(), [0.5, -0.5]);
+        let event = rx.try_recv().unwrap();
+        let mut events = store.subscribe();
+        let (idx, details) = store
+            .try_promote_gapless_next(&event.video_id, &event.token)
+            .await
+            .unwrap();
+        assert_eq!((idx, details.title.as_str()), (2, "last"));
+        assert_eq!(store.playback_generation(), before + 1);
+        let PlayerEvent::StateChanged(state) = events.try_recv().unwrap() else {
+            panic!("expected state snapshot")
+        };
+        assert_eq!(state.queue.unwrap().selected_item_index, 2);
+        assert_eq!(state.video_details.unwrap().title, "last");
+        assert_eq!(state.video_progress, 0.0);
+        assert_eq!(state.track_state, VideoState::Playing);
+        assert!(matches!(events.try_recv(), Ok(PlayerEvent::NewPlayback(v)) if v.title == "last"));
+        assert!(store
+            .try_promote_gapless_next(&event.video_id, &event.token)
+            .await
+            .is_none());
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gapless_never_renders_a_reordered_or_invalidated_duplicate() {
+        for reorder in [true, false] {
+            let store = ytmd_core::PlayerStateStore::new(80, false);
+            store
+                .set_queue_items(
+                    vec![
+                        queue_item("B", "current"),
+                        queue_item("A", "one"),
+                        queue_item("A", "two"),
+                    ],
+                    0,
+                )
+                .await;
+            let epoch = Arc::new(AtomicU64::new(0));
+            let token = store.gapless_token(8, 1, store.queue_revision(), epoch.clone(), 0);
+            let (current, _) = make_test_source(&[0.1, -0.1], 44_100, 2);
+            let (next, control) = make_test_source(&[0.9, -0.9], 44_100, 2);
+            let slot = GaplessSlot::new();
+            let (tx, rx) = channel::bounded(1);
+            slot.stage(GaplessQueued {
+                generation: 8,
+                token,
+                video_id: "A".into(),
+                source: next,
+                control: control.clone(),
+            });
+            let mut chain = GaplessChainSource::new(current, slot, Some(tx));
+            assert_eq!(chain.next(), Some(0.1));
+            if reorder {
+                store.move_in_queue(2, 1).await;
+            } else {
+                epoch.fetch_add(1, Ordering::AcqRel);
+            }
+            assert_eq!(chain.next(), Some(-0.1));
+            assert_eq!(chain.next(), None);
+            assert!(rx.is_empty());
+            assert!(control.cancel.load(Ordering::Acquire));
+            assert_eq!(
+                store.get_state().await.queue.unwrap().selected_item_index,
+                0
+            );
+        }
     }
 
     #[test]
@@ -195,6 +341,13 @@ mod tests {
             let (tx, rx) = crossbeam_channel::bounded(4);
             let next_slot = GaplessSlot::new();
             next_slot.stage(GaplessQueued {
+                token: ytmd_core::PlayerStateStore::new(80, false).gapless_token(
+                    7,
+                    0,
+                    0,
+                    Default::default(),
+                    0,
+                ),
                 generation: 7,
                 video_id: "track_b".to_string(),
                 source: src_b,
@@ -219,6 +372,30 @@ mod tests {
     }
 
     #[test]
+    fn gapless_does_not_announce_empty_or_unreportable_audio() {
+        for ready in [false, true] {
+            let (current, _) = make_test_source(&[0.25, -0.25], 48_000, 2);
+            let samples: &[f32] = if ready { &[0.5, -0.5] } else { &[] };
+            let (source, control) = make_test_source(samples, 48_000, 2);
+            let store = ytmd_core::PlayerStateStore::new(80, false);
+            let slot = GaplessSlot::new();
+            slot.stage(GaplessQueued {
+                token: store.gapless_token(1, 0, store.queue_revision(), Default::default(), 0),
+                generation: 1,
+                video_id: "next".into(),
+                source,
+                control: control.clone(),
+            });
+            // For the ready source a rendezvous channel simulates a busy receiver.
+            let (tx, rx) = channel::bounded(if ready { 0 } else { 1 });
+            let chain = GaplessChainSource::new(current, slot, Some(tx));
+            assert_eq!(chain.collect::<Vec<_>>(), [0.25, -0.25]);
+            assert!(rx.is_empty());
+            assert!(control.cancel.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
     fn gapless_chain_rejects_mismatched_sample_rate() {
         let a_samples = vec![0.25_f32; 64];
         let b_samples = vec![0.75_f32; 64];
@@ -227,6 +404,13 @@ mod tests {
 
         let next_slot = GaplessSlot::new();
         next_slot.stage(GaplessQueued {
+            token: ytmd_core::PlayerStateStore::new(80, false).gapless_token(
+                1,
+                0,
+                0,
+                Default::default(),
+                0,
+            ),
             generation: 1,
             video_id: "track_b".to_string(),
             source: src_b,
@@ -248,6 +432,13 @@ mod tests {
 
         let slot = GaplessSlot::new();
         slot.stage(GaplessQueued {
+            token: ytmd_core::PlayerStateStore::new(80, false).gapless_token(
+                1,
+                0,
+                0,
+                Default::default(),
+                0,
+            ),
             generation: 1,
             video_id: "b".to_string(),
             source: src_b,
@@ -256,6 +447,13 @@ mod tests {
         assert!(!ctrl_b.cancel.load(Ordering::Acquire));
 
         slot.stage(GaplessQueued {
+            token: ytmd_core::PlayerStateStore::new(80, false).gapless_token(
+                2,
+                0,
+                0,
+                Default::default(),
+                0,
+            ),
             generation: 2,
             video_id: "c".to_string(),
             source: src_c,

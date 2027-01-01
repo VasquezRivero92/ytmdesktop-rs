@@ -97,7 +97,9 @@ impl RangeProxy {
         parent_stop: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let (first_chunk, total_len) = fetcher
-            .fetch_range(0, INITIAL_PROBE_BYTES - 1)
+            .fetch_until(0, INITIAL_PROBE_BYTES - 1, &|| {
+                parent_stop.load(Ordering::Acquire)
+            })
             .map_err(|e| format!("No se pudo leer el flujo de video: {e}"))?;
         if first_chunk.is_empty() {
             return Err("El servidor devolvió un flujo de video vacío".to_string());
@@ -258,6 +260,32 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
+// Keep the existing stall budget, but poll teardown between short writes.
+fn write_video_bytes(mut bytes: &[u8], stream: &mut TcpStream, stopped: impl Fn() -> bool) -> bool {
+    let mut progress = Instant::now();
+    while !bytes.is_empty() {
+        if stopped() || progress.elapsed() >= Duration::from_secs(10) {
+            return false;
+        }
+        match stream.write(bytes) {
+            Ok(0) => return false,
+            Ok(n) => {
+                bytes = &bytes[n..];
+                progress = Instant::now();
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn handle_proxy_conn<F: RangeFetcher>(
     mut stream: TcpStream,
     fetcher: Arc<F>,
@@ -268,7 +296,7 @@ fn handle_proxy_conn<F: RangeFetcher>(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
 
     let mut method = String::new();
     let mut path = String::new();
@@ -410,6 +438,7 @@ fn handle_proxy_conn<F: RangeFetcher>(
         return;
     }
 
+    let stopped = || proxy_stop.load(Ordering::Acquire) || parent_stop.load(Ordering::Acquire);
     let mut pos = start;
     let cached_len = first_chunk.len() as u64;
 
@@ -429,7 +458,7 @@ fn handle_proxy_conn<F: RangeFetcher>(
                 .map(|e| e.min(cached_len - 1))
                 .unwrap_or(cached_len - 1);
             let slice = &first_chunk[pos as usize..=avail_end as usize];
-            if stream.write_all(slice).is_err() {
+            if !write_video_bytes(slice, &mut stream, stopped) {
                 break;
             }
             pos = avail_end + 1;
@@ -446,11 +475,19 @@ fn handle_proxy_conn<F: RangeFetcher>(
             if proxy_stop.load(Ordering::Relaxed) || parent_stop.load(Ordering::Relaxed) {
                 return;
             }
-            match fetcher.fetch_range(pos, chunk_end) {
-                Ok((bytes, _)) => {
+            match fetcher.fetch_until(pos, chunk_end, &|| {
+                proxy_stop.load(Ordering::Acquire) || parent_stop.load(Ordering::Acquire)
+            }) {
+                Ok((bytes, observed_total)) => {
+                    if matches!((total_len, observed_total), (Some(a), Some(b)) if a != b)
+                        || bytes.len() as u64 > chunk_end - pos + 1
+                    {
+                        return;
+                    }
                     fetched = Some(bytes);
                     break;
                 }
+                Err(_) if stopped() => return,
                 Err(_) if attempt < 2 => {
                     std::thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
                 }
@@ -464,7 +501,7 @@ fn handle_proxy_conn<F: RangeFetcher>(
         if bytes.is_empty() {
             break;
         }
-        if stream.write_all(&bytes).is_err() {
+        if !write_video_bytes(&bytes, &mut stream, stopped) {
             break;
         }
         pos += bytes.len() as u64;
@@ -1099,6 +1136,71 @@ mod tests {
     }
 
     #[test]
+    fn range_proxy_drop_cancels_stalled_origin_headers_and_body() {
+        for send_headers in [false, true] {
+            let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/data", origin.local_addr().unwrap());
+            let (ready, waiting) = sync_channel(1);
+            let (release, hold) = sync_channel(1);
+            let server = std::thread::spawn(move || {
+                for probe in [true, false] {
+                    let (mut socket, _) = origin.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut request = BufReader::new(&socket);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        assert!(request.read_line(&mut line).unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    if probe {
+                        socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-262143/524288\r\nContent-Length: 262144\r\nConnection: close\r\n\r\n").unwrap();
+                        socket
+                            .write_all(&vec![0; INITIAL_PROBE_BYTES as usize])
+                            .unwrap();
+                    } else {
+                        if send_headers {
+                            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 262144-524287/524288\r\nContent-Length: 262144\r\nConnection: close\r\n\r\nx").unwrap();
+                        }
+                        ready.send(()).unwrap();
+                        let _ = hold.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            });
+            let proxy =
+                RangeProxy::start(url, String::new(), Arc::new(AtomicBool::new(false))).unwrap();
+            let active = proxy.active_conns.clone();
+            let addr = proxy
+                .local_url
+                .strip_prefix("http://")
+                .unwrap()
+                .strip_suffix("/video")
+                .unwrap();
+            let mut socket = TcpStream::connect(addr).unwrap();
+            socket
+                .write_all(
+                    b"GET /video HTTP/1.1\r\nHost: localhost\r\nRange: bytes=262144-\r\n\r\n",
+                )
+                .unwrap();
+            waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+            let start = Instant::now();
+            drop(proxy);
+            let elapsed = start.elapsed();
+            let _ = release.send(());
+            server.join().unwrap();
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "proxy shutdown took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
     fn range_proxy_100_rapid_start_drop_cycles_leave_zero_orphan_workers() {
         let payload = vec![0x44u8; 300_000];
         let fetcher = Arc::new(MockFetcher { data: payload });
@@ -1119,6 +1221,88 @@ mod tests {
             let _ = sock.read_to_string(&mut resp);
             assert!(resp.starts_with("HTTP/1.1 200"));
             drop(proxy);
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires FFmpeg on PATH, uses only generated local frames"]
+    fn ffmpeg_100_offline_seek_decode_and_proxy_teardown_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seek.mp4");
+        let fixture = Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=4",
+                "-an",
+                "-c:v",
+                "mpeg4",
+                "-q:v",
+                "2",
+                "-g",
+                "15",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            fixture.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fixture.stderr)
+        );
+        let data = std::fs::read(path).unwrap();
+        assert!(data.len() > INITIAL_PROBE_BYTES as usize);
+        let fetcher = Arc::new(MockFetcher { data });
+        let mut previous = Vec::new();
+        for cycle in 0..100 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let proxy = RangeProxy::start_with_fetcher(fetcher.clone(), stop.clone()).unwrap();
+            let active = proxy.active_conns.clone();
+            let pos = if cycle % 2 == 0 { "0.5" } else { "3.0" };
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-nostdin",
+                    "-v",
+                    "error",
+                    "-xerror",
+                    "-rw_timeout",
+                    "3000000",
+                    "-ss",
+                    pos,
+                    "-i",
+                    &proxy.local_url,
+                    "-an",
+                    "-frames:v",
+                    "2",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "cycle {cycle}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.stdout.len(), 2 * 320 * 180 * 3);
+            assert_ne!(
+                output.stdout, previous,
+                "seek did not change the frame at cycle {cycle}"
+            );
+            previous = output.stdout;
+            stop.store(true, Ordering::Release);
+            drop(proxy);
+            assert_eq!(active.load(Ordering::Acquire), 0);
+            assert_eq!(Arc::strong_count(&fetcher), 1);
         }
     }
 

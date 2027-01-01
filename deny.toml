@@ -27,6 +27,18 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+# 2026-12-31: only the bundled font files and certificate data.
+# Notices are embedded in Settings > About. Recheck on every version change.
+[[licenses.exceptions]]
+name = "epaint_default_fonts"
+version = "=0.32.3"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+[[licenses.exceptions]]
+name = "webpki-roots"
+version = "=1.0.12"
+allow = ["CDLA-Permissive-2.0"]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"

@@ -11,7 +11,11 @@ ui-tests=[]
 ytmd-core = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-reqwest = { workspace = true, features = ["blocking"] }
+reqwest = { workspace = true }
+tokio = { workspace = true }
 rodio = { version = "0.20", default-features = false }
 symphonia = { version = "0.5", features = ["aac", "isomp4", "mp3", "ogg", "vorbis", "flac", "pcm", "wav", "mkv"] }
 crossbeam-channel = "0.5"
+
+[dev-dependencies]
+allocation-counter = "0.8.1"

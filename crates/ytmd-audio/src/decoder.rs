@@ -2,7 +2,7 @@ use crate::ring_buffer::{pcm_ring_buffer, PcmConsumer, PcmProducer};
 use crate::stream_source::{BufferedHttpStream, PagedStreamReader};
 use anyhow::{anyhow, Context, Result};
 use rodio::Source;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use symphonia::core::audio::SampleBuffer;
@@ -15,10 +15,38 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::{Time, TimeBase};
 use tracing::{debug, warn};
 
+// Nonnegative values are pending seek targets in milliseconds. Only the
+// decoder publishes boundaries and only the audio consumer acknowledges them.
+const SEEK_IDLE: i64 = -1;
+const SEEK_READY: i64 = -2;
+
+pub struct SeekSignal {
+    target: AtomicI64,
+    boundary: AtomicUsize,
+}
+
+impl Default for SeekSignal {
+    fn default() -> Self {
+        Self {
+            target: AtomicI64::new(SEEK_IDLE),
+            boundary: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl SeekSignal {
+    fn publish(&self, target: i64, producer: &PcmProducer) -> bool {
+        self.boundary
+            .store(producer.write_position(), Ordering::Relaxed);
+        self.target
+            .compare_exchange(target, SEEK_READY, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 pub struct DecodeControl {
     pub cancel: Arc<AtomicBool>,
-    pub flush: Arc<AtomicBool>,
-    pub seek_ms: Arc<AtomicI64>,
+    pub seek: Arc<SeekSignal>,
     pub seek_base_ms: Arc<AtomicU64>,
     pub played_samples: Arc<AtomicU64>,
     pub underrun_samples: Arc<AtomicU64>,
@@ -36,11 +64,10 @@ impl DecodeControl {
     }
 
     pub fn request_seek(&self, secs: f64) {
-        let ms = (secs.max(0.0) * 1000.0) as u64;
-        self.seek_base_ms.store(ms, Ordering::SeqCst);
+        let ms = (secs.max(0.0) * 1000.0) as i64;
+        self.seek_base_ms.store(ms as u64, Ordering::SeqCst);
         self.played_samples.store(0, Ordering::SeqCst);
-        self.flush.store(true, Ordering::SeqCst);
-        self.seek_ms.store(ms as i64, Ordering::SeqCst);
+        self.seek.target.store(ms, Ordering::Release);
     }
 
     pub fn position_secs(&self) -> f64 {
@@ -76,6 +103,8 @@ pub fn hint_from_mime(mime_type: &str) -> Hint {
         hint.with_extension("ogg");
     } else if lower.contains("mpeg") || lower.contains("mp3") {
         hint.with_extension("mp3");
+    } else if lower.contains("wav") {
+        hint.with_extension("wav");
     } else if lower.contains("flac") {
         hint.with_extension("flac");
     }
@@ -256,12 +285,11 @@ fn open_decode_internal(
         return Err(anyhow!("Stream open cancelled"));
     }
     let (producer, consumer) = pcm_ring_buffer(PCM_RING_CAPACITY);
-    let flush = Arc::new(AtomicBool::new(false));
+    let seek = Arc::new(SeekSignal::default());
     let underrun_samples = Arc::new(AtomicU64::new(0));
     let control = Arc::new(DecodeControl {
         cancel,
-        flush: flush.clone(),
-        seek_ms: Arc::new(AtomicI64::new(-1)),
+        seek: seek.clone(),
         seek_base_ms: Arc::new(AtomicU64::new(0)),
         played_samples: Arc::new(AtomicU64::new(0)),
         underrun_samples: underrun_samples.clone(),
@@ -293,7 +321,7 @@ fn open_decode_internal(
         control.channels,
         control.sample_rate,
         control.active.clone(),
-        flush,
+        seek,
         control.played_samples.clone(),
         underrun_samples,
     );
@@ -322,7 +350,7 @@ fn decode_loop(
             break;
         }
 
-        let pending_seek = control.seek_ms.swap(-1, Ordering::SeqCst);
+        let pending_seek = control.seek.target.load(Ordering::Acquire);
         if pending_seek >= 0 {
             let target_ms = pending_seek as u64;
             let target_time = Time::new(target_ms / 1000, (target_ms % 1000) as f64 / 1000.0);
@@ -389,6 +417,10 @@ fn decode_loop(
                     control.played_samples.store(0, Ordering::SeqCst);
                 }
             }
+            if !control.seek.publish(pending_seek, &producer) {
+                // A newer seek superseded this one while the decoder repositioned.
+                continue;
+            }
         }
 
         let packet = match probed.format.next_packet() {
@@ -452,10 +484,14 @@ fn decode_loop(
 
                 let mut offset = 0usize;
                 while offset < samples.len() && !control.cancel.load(Ordering::Relaxed) {
-                    if control.seek_ms.load(Ordering::Relaxed) >= 0 {
+                    if control.seek.target.load(Ordering::Acquire) >= 0 {
                         break;
                     }
-                    let pushed = producer.push_slice(&samples[offset..]);
+                    // Publish complete interleaved frames even when the ring is nearly full.
+                    let channels = control.channels.max(1) as usize;
+                    let free = producer.available_write();
+                    let end = samples.len().min(offset + free - free % channels);
+                    let pushed = producer.push_slice(&samples[offset..end]);
                     if pushed > 0 {
                         offset += pushed;
                     } else {
@@ -500,11 +536,13 @@ pub struct PcmStreamSource {
     channels: u16,
     sample_rate: u32,
     active: Arc<AtomicBool>,
-    flush: Arc<AtomicBool>,
+    seek: Arc<SeekSignal>,
     played_samples: Arc<AtomicU64>,
     underrun_samples: Arc<AtomicU64>,
     pending_played: u64,
     pending_underruns: u64,
+    silence_left: usize,
+    starved: bool,
 }
 
 impl PcmStreamSource {
@@ -513,7 +551,7 @@ impl PcmStreamSource {
         channels: u16,
         sample_rate: u32,
         active: Arc<AtomicBool>,
-        flush: Arc<AtomicBool>,
+        seek: Arc<SeekSignal>,
         played_samples: Arc<AtomicU64>,
         underrun_samples: Arc<AtomicU64>,
     ) -> Self {
@@ -525,12 +563,23 @@ impl PcmStreamSource {
             channels,
             sample_rate,
             active,
-            flush,
+            seek,
             played_samples,
             underrun_samples,
             pending_played: 0,
             pending_underruns: 0,
+            silence_left: 0,
+            starved: false,
         }
+    }
+
+    pub(crate) fn has_buffered_frame(&self) -> bool {
+        self.buf_len - self.cursor + self.consumer.available_read()
+            >= usize::from(self.channels.max(1))
+    }
+
+    pub(crate) fn is_starved(&self) -> bool {
+        self.starved
     }
 
     pub fn channel_count(&self) -> u16 {
@@ -560,41 +609,82 @@ impl Iterator for PcmStreamSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.flush.swap(false, Ordering::AcqRel) {
+        let target = self.seek.target.load(Ordering::Acquire);
+        if target != SEEK_IDLE {
+            if target != SEEK_READY
+                || self
+                    .seek
+                    .target
+                    .compare_exchange(SEEK_READY, SEEK_IDLE, Ordering::Acquire, Ordering::Relaxed)
+                    .is_err()
+            {
+                if !self.active.load(Ordering::Acquire)
+                    && self.seek.target.load(Ordering::Acquire) != SEEK_READY
+                {
+                    return None;
+                }
+                self.starved = true;
+                let channels = self.channels.max(1) as usize;
+                self.silence_left = if self.silence_left > 0 {
+                    self.silence_left - 1
+                } else {
+                    (channels - (self.cursor + 1) % channels) % channels
+                };
+                self.cursor = 0;
+                self.buf_len = 0;
+                self.pending_played = 0;
+                return Some(0.0);
+            }
+            // Finish the in-flight frame before restarting from channel zero.
+            if self.silence_left == 0 {
+                let channels = self.channels.max(1) as usize;
+                self.silence_left = (channels - self.cursor % channels) % channels;
+            }
             self.buf_len = 0;
             self.cursor = 0;
             self.pending_played = 0;
-            self.consumer.clear();
+            self.consumer
+                .discard_before(self.seek.boundary.load(Ordering::Acquire));
         }
 
-        if self.cursor < self.buf_len {
-            let sample = self.scratch[self.cursor];
-            self.cursor += 1;
-            self.pending_played += 1;
-            return Some(sample);
-        }
-
-        self.flush_counters();
-
-        let popped = self.consumer.pop_slice(&mut self.scratch);
-        if popped > 0 {
-            self.buf_len = popped;
-            self.cursor = 1;
-            self.pending_played = 1;
-            return Some(self.scratch[0]);
-        }
-
-        if self.active.load(Ordering::Acquire) {
+        if self.silence_left > 0 {
+            self.silence_left -= 1;
             self.pending_underruns += 1;
-            if self.pending_underruns >= PCM_SCRATCH_LEN as u64 {
-                self.underrun_samples
-                    .fetch_add(self.pending_underruns, Ordering::Relaxed);
-                self.pending_underruns = 0;
-            }
+            self.starved = true;
             return Some(0.0);
         }
 
-        None
+        if self.cursor >= self.buf_len {
+            let channels = self.channels.max(1) as usize;
+            let block = PCM_SCRATCH_LEN - PCM_SCRATCH_LEN % channels;
+            let mut popped = self.consumer.pop_slice(&mut self.scratch[..block]);
+            if popped == 0 && !self.active.load(Ordering::Acquire) {
+                // The producer may have published its last block between our first
+                // read and the acquire of the terminal flag. Drain it before EOF.
+                popped = self.consumer.pop_slice(&mut self.scratch[..block]);
+                if popped == 0 {
+                    self.flush_counters();
+                    return None;
+                }
+            }
+            if popped == 0 {
+                self.starved = true;
+                self.silence_left = channels - 1;
+                self.pending_underruns += 1;
+                if self.pending_played > 0 || self.pending_underruns >= PCM_SCRATCH_LEN as u64 {
+                    self.flush_counters();
+                }
+                return Some(0.0);
+            }
+            self.flush_counters();
+            self.starved = false;
+            self.buf_len = popped;
+            self.cursor = 0;
+        }
+        let sample = self.scratch[self.cursor];
+        self.cursor += 1;
+        self.pending_played += 1;
+        Some(sample)
     }
 }
 
@@ -620,11 +710,77 @@ impl Source for PcmStreamSource {
 mod tests {
     use super::*;
 
+    // Three one-second regions with distinct, exactly representable stereo values.
+    // This is a decoder fixture only. It never opens an output device.
+    fn seek_fixture() -> std::io::Cursor<Vec<u8>> {
+        let rate = 48_000u32;
+        let len = 3 * rate * 4;
+        let mut data = Vec::with_capacity((44 + len) as usize);
+        data.extend_from_slice(b"RIFF");
+        data.extend_from_slice(&(36 + len).to_le_bytes());
+        data.extend_from_slice(b"WAVEfmt ");
+        data.extend_from_slice(&16u32.to_le_bytes());
+        data.extend_from_slice(&1u16.to_le_bytes());
+        data.extend_from_slice(&2u16.to_le_bytes());
+        data.extend_from_slice(&rate.to_le_bytes());
+        data.extend_from_slice(&(rate * 4).to_le_bytes());
+        data.extend_from_slice(&4u16.to_le_bytes());
+        data.extend_from_slice(&16u16.to_le_bytes());
+        data.extend_from_slice(b"data");
+        data.extend_from_slice(&len.to_le_bytes());
+        for marker in [4096i16, 8192, 12288] {
+            for _ in 0..rate {
+                data.extend_from_slice(&marker.to_le_bytes());
+                data.extend_from_slice(&(-marker).to_le_bytes());
+            }
+        }
+        std::io::Cursor::new(data)
+    }
+
+    #[test]
+    fn real_decoder_seeks_forward_and_backward_with_paused_consumer() {
+        let OpenedStream {
+            mut source,
+            control,
+            ..
+        } = open_decode_from_media_source(
+            Box::new(seek_fixture()),
+            "audio/wav",
+            Default::default(),
+        )
+        .unwrap();
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !condition() {
+                if std::time::Instant::now() >= deadline {
+                    control.cancel();
+                    panic!("decoder did not progress: {:?}", control.last_error());
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        wait_for(&|| source.consumer.available_read() == PCM_RING_CAPACITY);
+        assert_eq!(source.next(), Some(0.125));
+        assert_eq!(source.next(), Some(-0.125));
+        for (pos, expected) in [(1.5, 0.25), (0.25, 0.125), (2.2, 0.375)] {
+            control.request_seek(pos);
+            wait_for(&|| control.seek.target.load(Ordering::Acquire) == SEEK_READY);
+            let mut frame = [source.next().unwrap(), source.next().unwrap()];
+            if source.is_starved() {
+                wait_for(&|| source.consumer.available_read() >= 2);
+                frame = [source.next().unwrap(), source.next().unwrap()];
+            }
+            assert_eq!(frame, [expected, -expected], "wrong region at {pos}");
+            assert!((control.position_secs() - pos).abs() < 0.1);
+        }
+        control.cancel();
+    }
+
     #[test]
     fn pcm_stream_source_flushes_stale_samples_on_seek() {
         let (mut prod, cons) = pcm_ring_buffer(256);
         let active = Arc::new(AtomicBool::new(true));
-        let flush = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(SeekSignal::default());
         let played = Arc::new(AtomicU64::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
         prod.push_slice(&[0.1, 0.2, 0.3, 0.4, 0.5]);
@@ -634,27 +790,88 @@ mod tests {
             2,
             48000,
             active.clone(),
-            flush.clone(),
+            seek.clone(),
             played.clone(),
             underruns,
         );
         assert_eq!(src.next(), Some(0.1));
 
         // Trigger flush; stale samples are cleared without blocking.
-        flush.store(true, Ordering::SeqCst);
+        seek.target.store(500, Ordering::Release);
         assert_eq!(src.next(), Some(0.0));
 
-        prod.push_slice(&[0.88]);
+        assert!(seek.publish(500, &prod));
+        prod.push_slice(&[0.88, 0.77]);
         assert_eq!(src.next(), Some(0.88));
+        assert_eq!(src.next(), Some(0.77));
         active.store(false, Ordering::SeqCst);
         assert_eq!(src.next(), None);
+    }
+
+    #[test]
+    fn paused_seek_keeps_new_pcm_and_skips_superseded_positions() {
+        let (mut tx, rx) = pcm_ring_buffer(256);
+        let seek = Arc::new(SeekSignal::default());
+        let mut src = PcmStreamSource::new(
+            rx,
+            2,
+            48000,
+            Default::default(),
+            seek.clone(),
+            Default::default(),
+            Default::default(),
+        );
+        tx.push_slice(&[0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(src.next(), Some(0.1));
+        assert_eq!(src.next(), Some(0.2));
+        tx.push_slice(&[0.5, 0.6]);
+        seek.target.store(500, Ordering::Release);
+        assert!(seek.publish(500, &tx));
+        tx.push_slice(&[0.7, 0.8]);
+        seek.target.store(750, Ordering::Release);
+        assert!(!seek.publish(500, &tx));
+        assert!(seek.publish(750, &tx));
+        tx.push_slice(&[0.9, 1.0]);
+        assert_eq!(src.collect::<Vec<_>>(), [0.9, 1.0]);
+    }
+
+    #[test]
+    fn underrun_recovery_aligns_channels_and_does_not_skip_buffering() {
+        use crate::dsp::{DspSource, SharedDsp};
+        let (mut tx, rx) = pcm_ring_buffer(256);
+        let active = Arc::new(AtomicBool::new(true));
+        let underruns = Arc::new(AtomicU64::new(0));
+        let played = Arc::new(AtomicU64::new(0));
+        let src = PcmStreamSource::new(
+            rx,
+            2,
+            8000,
+            active.clone(),
+            Default::default(),
+            played.clone(),
+            underruns.clone(),
+        );
+        let shared = SharedDsp::new();
+        shared.set_skip_silence(true);
+        let mut dsp = DspSource::new(src, shared).with_underrun_check(PcmStreamSource::is_starved);
+        for _ in 0..8001 {
+            assert_eq!(dsp.next(), Some(0.0));
+        }
+        tx.push_slice(&[0.125, -0.25]);
+        active.store(false, Ordering::Release);
+        assert_eq!(dsp.next(), Some(0.0));
+        assert_eq!(dsp.next(), Some(0.125));
+        assert_eq!(dsp.next(), Some(-0.25));
+        assert_eq!(dsp.next(), None);
+        assert_eq!(underruns.load(Ordering::Relaxed), 8002);
+        assert_eq!(played.load(Ordering::Relaxed), 2);
     }
 
     #[test]
     fn pcm_stream_source_never_blocks_on_empty_ring() {
         let (_prod, cons) = pcm_ring_buffer(256);
         let active = Arc::new(AtomicBool::new(true));
-        let flush = Arc::new(AtomicBool::new(false));
+        let seek = Arc::new(SeekSignal::default());
         let played = Arc::new(AtomicU64::new(0));
         let underruns = Arc::new(AtomicU64::new(0));
 
@@ -663,7 +880,7 @@ mod tests {
             2,
             48000,
             active.clone(),
-            flush,
+            seek,
             played,
             underruns.clone(),
         );

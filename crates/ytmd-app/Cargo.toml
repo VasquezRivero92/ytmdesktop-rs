@@ -26,11 +26,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 reqwest = { workspace = true }
 
-eframe = { version = "0.31", default-features = true }
-egui = "0.31"
+eframe = { version = "0.32", default-features = true }
+egui = "0.32"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "fallible_uint"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

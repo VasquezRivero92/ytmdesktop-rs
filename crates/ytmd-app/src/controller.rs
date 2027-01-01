@@ -42,7 +42,7 @@ pub async fn run_controller(
                     if innertube_hook.auth_epoch() != epoch {
                         return;
                     }
-                    let snapshot = {
+                    let save = {
                         let mut cfg = cfg_hook.write().await;
                         if innertube_hook.auth_epoch() != epoch || !cfg.auth.has_oauth() {
                             return;
@@ -52,15 +52,9 @@ pub async fn run_controller(
                             cfg.auth.oauth_refresh_token = Some(rt);
                         }
                         cfg.auth.oauth_expires_at = Some(tokens.expires_at);
-                        cfg.clone()
+                        saver_hook.save_now_with_vault_for_epoch(cfg.clone(), epoch)
                     };
-                    if innertube_hook.auth_epoch() != epoch {
-                        return;
-                    }
-                    if let Err(e) = saver_hook
-                        .save_now_with_vault_for_epoch(snapshot, epoch)
-                        .await
-                    {
+                    if let Err(e) = save.await {
                         store_hook.emit(PlayerEvent::Error(format!(
                             "Error al guardar tokens OAuth renovados: {e}"
                         )));
@@ -174,18 +168,11 @@ pub async fn run_controller(
                         store.set_track_state(VideoState::Paused).await;
                         let pos = audio.status().position_secs;
                         if pos > 0.0 {
-                            let snapshot = {
-                                let mut cfg = config.write().await;
-                                if cfg.private_listening {
-                                    None
-                                } else {
-                                    cfg.state.last_position_secs = pos;
-                                    last_saved_pos_secs = pos;
-                                    Some(cfg.clone())
-                                }
-                            };
-                            if let Some(snap) = snapshot {
-                                config_saver.schedule_save(snap);
+                            let mut cfg = config.write().await;
+                            if !cfg.private_listening {
+                                cfg.state.last_position_secs = pos;
+                                last_saved_pos_secs = pos;
+                                config_saver.schedule_save(cfg.clone());
                             }
                         }
                     }
@@ -584,15 +571,15 @@ pub async fn run_controller(
                         }
                         innertube.clear_auth().await;
                         let epoch = innertube.auth_epoch();
-                        let snapshot = {
+                        let save = {
                             let mut cfg = config.write().await;
                             cfg.auth.youtube_cookie = None;
                             cfg.auth.oauth_access_token = None;
                             cfg.auth.oauth_refresh_token = None;
                             cfg.auth.oauth_expires_at = None;
-                            cfg.clone()
+                            config_saver.save_now_with_vault_for_epoch(cfg.clone(), epoch)
                         };
-                        if let Err(e) = config_saver.save_now_with_vault_for_epoch(snapshot, epoch).await {
+                        if let Err(e) = save.await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -637,7 +624,7 @@ pub async fn run_controller(
                         innertube.set_cookie(cookie).await;
                     }
                     PlayerCommand::ApplyPreferences(mut cfg) => {
-                        let (snapshot, privacy_changed) = {
+                        let (save, privacy_changed) = {
                             let mut shared = config.write().await;
                             merge_preferences_preserving_live_auth(&mut cfg, &shared);
                             let privacy_changed = cfg.private_listening != shared.private_listening;
@@ -649,9 +636,9 @@ pub async fn run_controller(
                                 audio.set_crossfade_secs(cfg.playback.crossfade_secs);
                             }
                             *shared = *cfg;
-                            (shared.clone(), privacy_changed)
+                            (config_saver.save_now_with_vault(shared.clone()), privacy_changed)
                         };
-                        if let Err(e) = config_saver.save_now_with_vault(snapshot).await {
+                        if let Err(e) = save.await {
                             store.emit(PlayerEvent::Error(format!(
                                 "No se guardaron los ajustes: {e}"
                             )));
@@ -676,9 +663,9 @@ pub async fn run_controller(
                         audio.set_speed(clamped);
                         let mut cfg = config.write().await;
                         cfg.playback.speed = clamped;
-                        let snapshot = cfg.clone();
+                        let save = config_saver.save_now(cfg.clone());
                         drop(cfg);
-                        if let Err(e) = config_saver.save_now(snapshot).await {
+                        if let Err(e) = save.await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -697,13 +684,13 @@ pub async fn run_controller(
                     }
                     PlayerCommand::SetOutputDevice(dev) => {
                         audio.set_output_device(dev.clone());
-                        let snapshot = {
+                        let save = {
                             let mut cfg = config.write().await;
                             cfg.switch_device(dev);
                             audio.set_equalizer(cfg.equalizer.enabled, cfg.equalizer.bands_db);
-                            cfg.clone()
+                            config_saver.save_now(cfg.clone())
                         };
-                        if let Err(e) = config_saver.save_now(snapshot).await {
+                        if let Err(e) = save.await {
                             store.emit(PlayerEvent::Error(format!("Error al guardar: {e}")));
                         }
                     }
@@ -809,24 +796,20 @@ pub async fn run_controller(
                         video_id,
                         offset_ms,
                     } => {
-                        let snapshot = {
-                            let mut cfg = config.write().await;
-                            if offset_ms == 0 {
-                                cfg.lyrics.per_song_offsets_ms.remove(&video_id);
-                            } else {
-                                cfg.lyrics.per_song_offsets_ms.insert(video_id, offset_ms);
-                            }
-                            cfg.clone()
-                        };
-                        config_saver.schedule_save(snapshot);
+                        let mut cfg = config.write().await;
+                        if offset_ms == 0 {
+                            cfg.lyrics.per_song_offsets_ms.remove(&video_id);
+                        } else {
+                            cfg.lyrics.per_song_offsets_ms.insert(video_id, offset_ms);
+                        }
+                        config_saver.schedule_save(cfg.clone());
                     }
                 }
             }
             _ = ticker.tick() => {
                 if dirty_since.is_some_and(|t| t.elapsed() >= Duration::from_millis(400)) {
                     dirty_since = None;
-                    let snapshot = config.read().await.clone();
-                    config_saver.schedule_save(snapshot);
+                    config_saver.schedule_save(config.read().await.clone());
                 }
                 let audio_st = audio.status();
                 let (playback, volume, smart_mix, beats) = {
@@ -880,68 +863,57 @@ pub async fn run_controller(
                     if ev.generation != current_audio_gen {
                         continue;
                     }
-                    if let Some((_next_idx, item, playlist_id)) =
-                        store.try_promote_gapless_next(&ev.video_id).await
+                    if let Some((_next_idx, details)) =
+                        store.try_promote_gapless_next(&ev.video_id, &ev.token).await
                     {
-                        let details = VideoDetails {
-                                    id: item.video_id.clone(),
-                                    title: item.title.clone(),
-                                    author: item.author.clone(),
-                                    album: item.album.clone(),
-                                    album_id: item.album_id.clone(),
-                                    channel_id: item.channel_id.clone().unwrap_or_default(),
-                                    duration_seconds: item.duration_seconds,
-                                    thumbnails: item.thumbnails.clone(),
-                                    video_type: VideoType::MusicAudio,
-                                    like_status: LikeStatus::Unknown,
-                                    is_live: false,
-                                };
-                                store.set_track(details.clone(), playlist_id).await;
-                                store.set_progress(0.0).await;
-                                store.set_track_state(VideoState::Playing).await;
-                                *active_sponsor_segments.write().await = Vec::new();
-                                last_finished_handled = false;
-                                last_reported_pos = 0.0;
-                                last_saved_pos_secs = 0.0;
-                                ab_repeat = AbRepeat::default();
-                                last_sponsor_skip_end = -1.0;
-                                adaptive_fade = None;
-                                recovery_budget.reset_for_new_track();
-                                promoted_gapless = true;
+                        *active_sponsor_segments.write().await = Vec::new();
+                        last_finished_handled = false;
+                        last_reported_pos = 0.0;
+                        last_saved_pos_secs = 0.0;
+                        ab_repeat = AbRepeat::default();
+                        last_sponsor_skip_end = -1.0;
+                        adaptive_fade = None;
+                        recovery_budget.reset_for_new_track();
+                        promoted_gapless = true;
 
-                                let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch, crossfade_secs, smart_mix_cfg) = {
-                                    let cfg = config.read().await;
-                                    (
-                                        cfg.downloads_dir_path(),
-                                        cfg.lyrics.use_lrclib,
-                                        cfg.playback.sponsorblock_enabled,
-                                        cfg.playback.gapless_prefetch,
-                                        cfg.playback.crossfade_secs,
-                                        cfg.smart_mix,
-                                    )
-                                };
-                                spawn_track_enrichment(
-                                    innertube.clone(),
-                                    store.clone(),
-                                    active_sponsor_segments.clone(),
-                                    details.id.clone(),
-                                    details.title.clone(),
-                                    details.author.clone(),
-                                    details.album.clone(),
-                                    details.duration_seconds,
-                                    use_sponsorblock,
-                                    use_lrclib,
-                                );
-                                if use_prefetch {
-                                    spawn_next_prefetch_and_gapless(
-                                        innertube.clone(),
-                                        store.clone(),
-                                        audio.clone(),
-                                        details.id.clone(),
-                                        downloads_dir,
-                                        crossfade_secs <= 0.05 && !smart_mix_cfg,
-                                    );
-                                }
+                        let (downloads_dir, use_lrclib, use_sponsorblock, use_prefetch, crossfade_secs, smart_mix_cfg) = {
+                            let cfg = config.read().await;
+                            (
+                                cfg.downloads_dir_path(),
+                                cfg.lyrics.use_lrclib,
+                                cfg.playback.sponsorblock_enabled,
+                                cfg.playback.gapless_prefetch,
+                                cfg.playback.crossfade_secs,
+                                cfg.smart_mix,
+                            )
+                        };
+                        spawn_track_enrichment(
+                            innertube.clone(),
+                            store.clone(),
+                            active_sponsor_segments.clone(),
+                            details.id.clone(),
+                            details.title.clone(),
+                            details.author.clone(),
+                            details.album.clone(),
+                            details.duration_seconds,
+                            use_sponsorblock,
+                            use_lrclib,
+                        );
+                        if use_prefetch {
+                            spawn_next_prefetch_and_gapless(
+                                innertube.clone(),
+                                store.clone(),
+                                audio.clone(),
+                                details.id.clone(),
+                                downloads_dir,
+                                crossfade_secs <= 0.05 && !smart_mix_cfg,
+                            );
+                        }
+                    } else if audio.status().generation == ev.generation {
+                        // The sink has crossed the boundary but the queue rejected the event.
+                        audio.stop();
+                        store.set_track_state(VideoState::Unknown).await;
+                        promoted_gapless = true;
                     }
                 }
                 if promoted_gapless {
@@ -987,17 +959,10 @@ pub async fn run_controller(
                         && (audio_st.position_secs - last_saved_pos_secs).abs() >= 15.0
                     {
                         last_saved_pos_secs = audio_st.position_secs;
-                        let snapshot = {
-                            let mut cfg = config.write().await;
-                            if cfg.private_listening {
-                                None
-                            } else {
-                                cfg.state.last_position_secs = audio_st.position_secs;
-                                Some(cfg.clone())
-                            }
-                        };
-                        if let Some(snap) = snapshot {
-                            config_saver.schedule_save(snap);
+                        let mut cfg = config.write().await;
+                        if !cfg.private_listening {
+                            cfg.state.last_position_secs = audio_st.position_secs;
+                            config_saver.schedule_save(cfg.clone());
                         }
                     }
 
@@ -1110,15 +1075,15 @@ async fn verify_and_import_account(
         return Err("La sesión cambió durante la verificación de cuenta.".to_string());
     }
 
-    let snapshot = {
+    let save = {
         let mut cfg = config.write().await;
+        if innertube.auth_epoch() != committed_epoch {
+            return Err("La sesión cambió antes de guardar la cuenta.".to_string());
+        }
         cfg.auth.youtube_cookie = Some(normalized);
-        cfg.clone()
+        config_saver.save_now_with_vault_for_epoch(cfg.clone(), committed_epoch)
     };
-    if let Err(e) = config_saver
-        .save_now_with_vault_for_epoch(snapshot, committed_epoch)
-        .await
-    {
+    if let Err(e) = save.await {
         return Err(format!("Error al guardar: {e}"));
     }
 
@@ -1168,19 +1133,19 @@ async fn start_oauth_web_login(
     innertube.set_oauth_state(Some(state)).await;
     let committed_epoch = innertube.auth_epoch();
 
-    let snapshot = {
+    let save = {
         let mut cfg = config.write().await;
+        if innertube.auth_epoch() != committed_epoch {
+            return Err("La sesión cambió antes de guardar la cuenta.".to_string());
+        }
         cfg.auth.oauth_client_id = client_id.trim().to_string();
         cfg.auth.oauth_client_secret = client_secret.trim().to_string();
         cfg.auth.oauth_access_token = Some(tokens.access_token.clone());
         cfg.auth.oauth_refresh_token = tokens.refresh_token.clone();
         cfg.auth.oauth_expires_at = Some(tokens.expires_at);
-        cfg.clone()
+        config_saver.save_now_with_vault_for_epoch(cfg.clone(), committed_epoch)
     };
-    if let Err(e) = config_saver
-        .save_now_with_vault_for_epoch(snapshot, committed_epoch)
-        .await
-    {
+    if let Err(e) = save.await {
         return Err(format!("Error al guardar: {e}"));
     }
 
@@ -1428,28 +1393,18 @@ async fn play_video_internal(
         should_fetch_queue = true;
     }
 
-    let (cfg_volume, cfg_muted, ratio_volume, snapshot_to_save) = {
+    let (cfg_volume, cfg_muted, ratio_volume) = {
         let mut cfg = config.write().await;
-        let snap = if cfg.private_listening {
-            None
-        } else {
+        if !cfg.private_listening {
             if cfg.state.last_video_id.as_deref() != Some(video_id) {
                 cfg.state.last_position_secs = 0.0;
             }
             cfg.state.last_video_id = Some(video_id.to_string());
             cfg.state.last_playlist_id = playlist_id.clone();
-            Some(cfg.clone())
-        };
-        (
-            cfg.state.volume,
-            cfg.state.muted,
-            cfg.playback.ratio_volume,
-            snap,
-        )
+            config_saver.schedule_save(cfg.clone());
+        }
+        (cfg.state.volume, cfg.state.muted, cfg.playback.ratio_volume)
     };
-    if let Some(snap) = snapshot_to_save {
-        config_saver.schedule_save(snap);
-    }
     let amplitude = volume_to_amplitude(cfg_volume, ratio_volume);
     if let Some(local_path) = offline_path {
         info!(video_id, path = %local_path.display(), "Playing track from offline downloads");
@@ -1631,9 +1586,11 @@ fn spawn_next_prefetch_and_gapless(
     downloads_dir: std::path::PathBuf,
     allow_gapless_stage: bool,
 ) {
+    let initial_queue_rev = store.queue_revision();
+    let initial_playback = store.playback_generation();
+    let initial_audio_gen = audio.status().generation;
+    let (epoch, expected_epoch) = audio.gapless_epoch();
     tokio::spawn(async move {
-        let initial_queue_rev = store.queue_revision();
-        let initial_audio_gen = audio.status().generation;
         let Some(next_idx) = store.next_index(false).await else {
             return;
         };
@@ -1645,8 +1602,15 @@ fn spawn_next_prefetch_and_gapless(
         else {
             return;
         };
+        let token = store.gapless_token(
+            initial_audio_gen,
+            next_idx,
+            initial_queue_rev,
+            epoch,
+            expected_epoch,
+        );
         let next_vid = next_item.video_id;
-        if next_vid == current_id {
+        if !token.is_current() || store.playback_generation() != initial_playback {
             return;
         }
 
@@ -1675,7 +1639,7 @@ fn spawn_next_prefetch_and_gapless(
                         .and_then(|q| q.items.get(next_idx))
                         .is_some_and(|v| v.video_id == next_vid)
                 {
-                    audio.stage_gapless_file(next_vid, path);
+                    audio.stage_gapless_file(token.clone(), next_vid, path);
                 }
                 return;
             }
@@ -1708,6 +1672,7 @@ fn spawn_next_prefetch_and_gapless(
             );
             if allow_gapless_stage {
                 audio.stage_gapless_next(
+                    token,
                     next_vid,
                     stream.url,
                     stream.mime_type,

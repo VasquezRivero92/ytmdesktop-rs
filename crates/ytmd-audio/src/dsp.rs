@@ -28,13 +28,35 @@ impl Default for DspSettings {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SharedDsp {
     spectrum_requested: Arc<AtomicBool>,
     settings_gen: Arc<AtomicU64>,
     analysis: Arc<Mutex<(std::collections::VecDeque<f32>, f32)>>,
     pub settings: Arc<Mutex<DspSettings>>,
     pub spectrum: Arc<Mutex<[f32; VISUALIZER_BANDS]>>,
+}
+
+const ANALYSIS_HISTORY: usize = 1600;
+static HANN: std::sync::LazyLock<[f32; 512]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| 0.5 * (1. - (2. * PI * i as f32 / 511.).cos()))
+});
+
+impl Default for SharedDsp {
+    fn default() -> Self {
+        // Prepare the visualizer outside the audio callback.
+        std::sync::LazyLock::force(&HANN);
+        Self {
+            spectrum_requested: Default::default(),
+            settings_gen: Default::default(),
+            analysis: Arc::new(Mutex::new((
+                std::collections::VecDeque::with_capacity(ANALYSIS_HISTORY),
+                0.0,
+            ))),
+            settings: Default::default(),
+            spectrum: Default::default(),
+        }
+    }
 }
 
 impl SharedDsp {
@@ -202,6 +224,9 @@ pub struct DspSource<S> {
     skip_silence: bool,
     silence_samples: usize,
     silence_threshold_samples: usize,
+    wake_frame: Box<[f32]>,
+    buffered_frame: bool,
+    is_starved: fn(&S) -> bool,
     coeffs: [BiquadCoeffs; 10],
     states: Vec<[BiquadState; 10]>,
     // Loudness normalizer state
@@ -239,6 +264,9 @@ impl<S: Source<Item = f32>> DspSource<S> {
             normalize_enabled: false,
             skip_silence: false,
             silence_samples: 0,
+            wake_frame: vec![0.0; channels].into_boxed_slice(),
+            buffered_frame: false,
+            is_starved: |_| false,
             silence_threshold_samples: (sample_rate * channels as f32 * 0.45) as usize,
             coeffs: [BiquadCoeffs::default(); 10],
             states: vec![[BiquadState::default(); 10]; channels],
@@ -254,6 +282,46 @@ impl<S: Source<Item = f32>> DspSource<S> {
         };
         this.sync_settings();
         this
+    }
+
+    pub(crate) fn with_underrun_check(mut self, check: fn(&S) -> bool) -> Self {
+        self.is_starved = check;
+        self
+    }
+
+    fn next_input(&mut self) -> Option<f32> {
+        if self.cur_channel == 0 {
+            self.buffered_frame = false;
+            if self.skip_silence && self.silence_samples >= self.silence_threshold_samples {
+                // Examine complete frames so a right-only onset stays on the right.
+                // Synthetic silence from an empty ring must never be fast-forwarded.
+                for _ in 0..1024 {
+                    for sample in &mut self.wake_frame {
+                        *sample = self.inner.next()?;
+                    }
+                    if (self.is_starved)(&self.inner)
+                        || self.wake_frame.iter().any(|s| s.abs() >= 0.006)
+                    {
+                        self.silence_samples = 0;
+                        break;
+                    }
+                }
+                self.buffered_frame = true;
+            }
+        }
+        let sample = if self.buffered_frame {
+            self.wake_frame[self.cur_channel]
+        } else {
+            self.inner.next()?
+        };
+        if self.skip_silence {
+            if sample.abs() < 0.004 && !(self.is_starved)(&self.inner) {
+                self.silence_samples = self.silence_samples.saturating_add(1);
+            } else {
+                self.silence_samples = 0;
+            }
+        }
+        Some(sample)
     }
 
     fn sync_settings(&mut self) {
@@ -290,7 +358,7 @@ impl<S: Source<Item = f32>> DspSource<S> {
         }
         if let Ok(mut a) = self.shared.analysis.try_lock() {
             a.1 = self.sample_rate / n as f32;
-            if a.0.len() >= 1600 {
+            if a.0.len() >= ANALYSIS_HISTORY {
                 a.0.pop_front();
             }
             a.0.push_back(self.vis_buf.iter().fold(0_f32, |v, x| v.max(x.abs())));
@@ -304,9 +372,6 @@ impl<S: Source<Item = f32>> DspSource<S> {
             self.vis_buf.clear();
             return;
         }
-        static HANN: std::sync::LazyLock<[f32; 512]> = std::sync::LazyLock::new(|| {
-            std::array::from_fn(|i| 0.5 * (1. - (2. * PI * i as f32 / 511.).cos()))
-        });
         for (x, w) in self.vis_buf.iter_mut().zip(HANN.iter()) {
             *x *= w;
         }
@@ -345,38 +410,12 @@ impl<S: Source<Item = f32>> Iterator for DspSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut sample = self.inner.next()?;
+        let mut sample = self.next_input()?;
 
         self.samples_since_sync += 1;
         if self.samples_since_sync >= 2048 {
             self.samples_since_sync = 0;
             self.sync_settings();
-        }
-
-        // Skip prolonged silence (>450ms below -48 dB) when enabled
-        if self.skip_silence {
-            const SILENCE_AMP: f32 = 0.004;
-            const WAKE_AMP: f32 = 0.006;
-            if sample.abs() < SILENCE_AMP {
-                self.silence_samples = self.silence_samples.saturating_add(1);
-                if self.silence_samples > self.silence_threshold_samples {
-                    // Fast-forward up to one frame-aligned block per call to stay responsive
-                    let max_skip = 1024 * self.channels;
-                    let mut skipped = 0usize;
-                    while skipped < max_skip {
-                        let next_s = self.inner.next()?;
-                        skipped += 1;
-                        if next_s.abs() >= WAKE_AMP {
-                            self.silence_samples = 0;
-                            sample = next_s;
-                            break;
-                        }
-                        sample = next_s;
-                    }
-                }
-            } else {
-                self.silence_samples = 0;
-            }
         }
 
         if !sample.is_finite() {
@@ -587,6 +626,27 @@ mod tests {
             samples.len()
         );
         assert!(samples.iter().filter(|&&s| s > 0.3).count() >= 990);
+    }
+
+    #[test]
+    fn skip_silence_preserves_the_first_frame_and_channel_order() {
+        for channels in [2u16, 6] {
+            let mut data = vec![0.0; 8_000 * channels as usize];
+            let signal: Vec<f32> = (0..channels).map(|ch| ch as f32 / 10.0).collect();
+            for _ in 0..32 {
+                data.extend_from_slice(&signal);
+            }
+            let source = rodio::buffer::SamplesBuffer::new(channels, 8_000, data);
+            let shared = SharedDsp::new();
+            shared.set_skip_silence(true);
+            let out: Vec<_> = DspSource::new(source, shared).collect();
+            assert_eq!(out.len() % channels as usize, 0);
+            let frames = out.len() / channels as usize;
+            assert!((3_600..4_000).contains(&frames));
+            for frame in out.chunks_exact(channels as usize).rev().take(32) {
+                assert_eq!(frame, signal.as_slice());
+            }
+        }
     }
 
     #[test]

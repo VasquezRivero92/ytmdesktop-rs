@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod browser_login;
+mod circuit;
 pub mod downloads;
 pub mod lyrics_client;
 pub mod oauth;
@@ -43,6 +44,11 @@ type CachedShelves = Arc<RwLock<Option<(Vec<ShelfSection>, Instant)>>>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
+    #[error("InnerTube {endpoint} temporarily paused, retry in {retry_after_secs}s")]
+    CircuitOpen {
+        endpoint: String,
+        retry_after_secs: u64,
+    },
     #[error("InnerTube {endpoint} unauthorized (HTTP {status})")]
     Unauthorized { endpoint: String, status: u16 },
     #[error("InnerTube {endpoint} rate-limited (HTTP 429, retry_after={retry_after_secs:?}s)")]
@@ -114,6 +120,7 @@ fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
 
 #[derive(Clone)]
 pub struct InnerTubeClient {
+    circuits: circuit::Circuits,
     http: reqwest::Client,
     cookie: Arc<RwLock<Option<String>>>,
     oauth: Arc<RwLock<Option<OAuthState>>>,
@@ -142,6 +149,7 @@ impl InnerTubeClient {
         }
         let http = builder.build()?;
         Ok(Self {
+            circuits: circuit::Circuits::default(),
             http,
             cookie: Arc::new(RwLock::new(cookie)),
             oauth: Arc::new(RwLock::new(None)),
@@ -419,6 +427,28 @@ impl InnerTubeClient {
         base: &str,
         endpoint: &str,
         kind: InnerTubeClientKind,
+        body: Value,
+        include_auth: bool,
+    ) -> Result<Value> {
+        let permit = self.circuits.enter(base, endpoint, Instant::now())?;
+        let result = self
+            .send_innertube(base, endpoint, kind, body, include_auth)
+            .await;
+        permit.finish(
+            result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<ApiError>()),
+            Instant::now(),
+        );
+        result
+    }
+
+    async fn send_innertube(
+        &self,
+        base: &str,
+        endpoint: &str,
+        kind: InnerTubeClientKind,
         mut body: Value,
         include_auth: bool,
     ) -> Result<Value> {
@@ -505,6 +535,9 @@ impl InnerTubeClient {
                     endpoint: endpoint.to_string(),
                     retry_after_secs,
                 });
+                if retry_after_secs.is_some_and(|s| s > 5) {
+                    break;
+                }
                 continue;
             }
             if status.is_server_error() {
@@ -513,6 +546,9 @@ impl InnerTubeClient {
                     status: status_code,
                     retry_after_secs,
                 });
+                if retry_after_secs.is_some_and(|s| s > 5) {
+                    break;
+                }
                 continue;
             }
 
@@ -526,16 +562,20 @@ impl InnerTubeClient {
                 }
             }
 
-            let bytes = resp.bytes().await.map_err(|e| ApiError::Network {
+            let mut resp = resp;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| ApiError::Network {
                 endpoint: endpoint.to_string(),
                 detail: redact_sensitive(&e.without_url().to_string()),
-            })?;
-            if bytes.len() > MAX_INNERTUBE_JSON_BYTES {
-                return Err(ApiError::ResponseTooLarge {
-                    endpoint: endpoint.to_string(),
-                    limit_bytes: MAX_INNERTUBE_JSON_BYTES,
+            })? {
+                if chunk.len() > MAX_INNERTUBE_JSON_BYTES - bytes.len() {
+                    return Err(ApiError::ResponseTooLarge {
+                        endpoint: endpoint.to_string(),
+                        limit_bytes: MAX_INNERTUBE_JSON_BYTES,
+                    }
+                    .into());
                 }
-                .into());
+                bytes.extend_from_slice(&chunk);
             }
 
             if !status.is_success() {
@@ -1652,6 +1692,52 @@ mod prefetch_tests {
     }
 
     #[tokio::test]
+    async fn innertube_caps_unfinished_chunked_json_before_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (release, hold) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            socket.read_exact(&mut request[..1]).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            let block = vec![b' '; 65536];
+            for _ in 0..MAX_INNERTUBE_JSON_BYTES / block.len() {
+                socket.write_all(b"10000\r\n").await.unwrap();
+                socket.write_all(&block).await.unwrap();
+                socket.write_all(b"\r\n").await.unwrap();
+            }
+            socket.write_all(b"1\r\nx\r\n").await.unwrap();
+            // Deliberately omit the final zero-length chunk until the client rejects the data.
+            let _ = hold.await;
+        });
+        let client = InnerTubeClient::new(None).unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.post_innertube_with_auth(
+                &base,
+                "browse",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            ),
+        )
+        .await
+        .expect("client waited for EOF")
+        .unwrap_err();
+        release.send(()).unwrap();
+        server.await.unwrap();
+        assert!(matches!(
+            result.downcast_ref::<ApiError>(),
+            Some(ApiError::ResponseTooLarge { .. })
+        ));
+    }
+
+    #[tokio::test]
     async fn innertube_error_classification_handles_html_503_invalid_json_401_and_429() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn serve_once(raw_http: &'static str) -> String {
@@ -1727,6 +1813,22 @@ mod prefetch_tests {
                 retry_after_secs: Some(7),
                 ..
             })
+        ));
+
+        let paused = client
+            .clone()
+            .post_innertube_with_auth(
+                &base_429,
+                "rate",
+                InnerTubeClientKind::WebRemix,
+                json!({}),
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            paused.downcast_ref::<ApiError>(),
+            Some(ApiError::CircuitOpen { .. })
         ));
 
         let base_bad_json = serve_once(

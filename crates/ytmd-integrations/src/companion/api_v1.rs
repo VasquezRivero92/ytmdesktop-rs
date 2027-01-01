@@ -557,7 +557,7 @@ async fn post_request_token(
 
     let token = uuid::Uuid::new_v4().to_string().replace('-', "");
     let token_id = uuid::Uuid::new_v4().to_string();
-    let snapshot = {
+    let save: ytmd_core::PersistFuture = {
         let mut cfg = shared.config.write().await;
         cfg.integrations
             .companion_auth_tokens
@@ -567,18 +567,20 @@ async fn post_request_token(
                 app_name: entry.app_name,
                 token: token.clone(),
             });
-        cfg.clone()
+        let snapshot = cfg.clone();
+        if let Some(ref persistence) = shared.persistence {
+            persistence.save_now_with_vault(snapshot)
+        } else {
+            Box::pin(async move {
+                tokio::task::spawn_blocking(move || crate::vault::save_config_with_vault(&snapshot))
+                    .await
+                    .map_err(|e| format!("Persistence task failed: {e}"))
+                    .and_then(|r| r.map_err(|e| e.to_string()))
+            })
+        }
     };
 
-    let persist_res = if let Some(ref persistence) = shared.persistence {
-        persistence.save_now_with_vault(snapshot).await
-    } else {
-        tokio::task::spawn_blocking(move || crate::vault::save_config_with_vault(&snapshot))
-            .await
-            .map_err(|e| format!("Persistence task failed: {e}"))
-            .and_then(|r| r.map_err(|e| e.to_string()))
-    };
-
+    let persist_res = save.await;
     if let Err(e) = persist_res {
         let mut cfg = shared.config.write().await;
         cfg.integrations

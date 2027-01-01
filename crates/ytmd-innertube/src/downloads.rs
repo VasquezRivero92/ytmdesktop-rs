@@ -286,7 +286,10 @@ impl DownloadManager {
             thumbnail_url,
             file_path: dest.to_string_lossy().to_string(),
             file_size_bytes: total_bytes,
-            downloaded_at: chrono::Utc::now().timestamp(),
+            downloaded_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
         };
 
         self.upsert_index(track.clone())?;

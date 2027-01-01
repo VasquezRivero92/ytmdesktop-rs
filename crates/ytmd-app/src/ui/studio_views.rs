@@ -260,12 +260,12 @@ pub fn render_now_playing(
                             for mins in [15_u64, 30, 45, 60] {
                                 if ui.button(format!("{mins} min")).clicked() {
                                     let _ = cmd_tx.send(PlayerCommand::SetSleepTimer(Some(mins)));
-                                    ui.close_menu();
+                                    ui.close_kind(egui::UiKind::Menu);
                                 }
                             }
                             if sleep_remaining_secs.is_some() && ui.button("Cancelar").clicked() {
                                 let _ = cmd_tx.send(PlayerCommand::SetSleepTimer(None));
-                                ui.close_menu();
+                                ui.close_kind(egui::UiKind::Menu);
                             }
                         },
                     );
@@ -498,7 +498,7 @@ fn draw_karaoke_line(
     if fill_fraction >= 0.999 {
         ui.painter().galley(text_pos, galley_lit, lit_color);
     } else {
-        let row_rects: Vec<Rect> = galley_base.rows.iter().map(|r| r.rect).collect();
+        let row_rects: Vec<Rect> = galley_base.rows.iter().map(|r| r.rect()).collect();
         let total_w: f32 = row_rects.iter().map(|r| r.width()).sum();
         ui.painter().galley(text_pos, galley_base, base_color);
 

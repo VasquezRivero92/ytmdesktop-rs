@@ -29,6 +29,27 @@ pub struct LikeMutationToken {
     pub optimistic: LikeStatus,
 }
 
+/// A queue position identifies a single occurrence only within its revision.
+#[derive(Clone, Debug)]
+pub struct GaplessToken {
+    pub generation: u64,
+    index: usize,
+    revision: u64,
+    playback: Arc<AtomicU64>,
+    expected_playback: u64,
+    queue: Arc<AtomicU64>,
+    epoch: Arc<AtomicU64>,
+    expected_epoch: u64,
+}
+
+impl GaplessToken {
+    pub fn is_current(&self) -> bool {
+        self.queue.load(Ordering::Acquire) == self.revision
+            && self.playback.load(Ordering::Acquire) == self.expected_playback
+            && self.epoch.load(Ordering::Acquire) == self.expected_epoch
+    }
+}
+
 #[derive(Clone)]
 pub struct PlayerStateStore {
     state: Arc<RwLock<PlayerState>>,
@@ -96,7 +117,9 @@ impl PlayerStateStore {
     {
         let snapshot = {
             let mut guard = self.state.write().await;
-            let prev_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
+            // Keep a weak reference so Arc::make_mut cannot edit the queue in place.
+            let previous = guard.queue.as_ref().map(Arc::downgrade);
+            let prev_queue_ptr = previous.as_ref().map(std::sync::Weak::as_ptr);
             f(&mut guard);
             let new_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
             if prev_queue_ptr != new_queue_ptr {
@@ -114,7 +137,9 @@ impl PlayerStateStore {
     {
         let snapshot = {
             let mut guard = self.state.write().await;
-            let prev_queue_ptr = guard.queue.as_ref().map(Arc::as_ptr);
+            // Keep a weak reference so Arc::make_mut cannot edit the queue in place.
+            let previous = guard.queue.as_ref().map(Arc::downgrade);
+            let prev_queue_ptr = previous.as_ref().map(std::sync::Weak::as_ptr);
             if !f(&mut guard) {
                 return None;
             }
@@ -473,13 +498,33 @@ impl PlayerStateStore {
         selected
     }
 
-    /// Atomically verifies that the next expected queue item matches `expected_video_id`
-    /// before mutating `selected_item_index` or `item.selected`.
+    pub fn gapless_token(
+        &self,
+        generation: u64,
+        index: usize,
+        revision: u64,
+        epoch: Arc<AtomicU64>,
+        expected_epoch: u64,
+    ) -> GaplessToken {
+        GaplessToken {
+            generation,
+            index,
+            revision,
+            playback: self.playback_generation.clone(),
+            expected_playback: self.playback_generation(),
+            queue: self.queue_rev.clone(),
+            epoch,
+            expected_epoch,
+        }
+    }
+
+    /// Publish queue selection, track metadata and playback position in one snapshot.
     pub async fn try_promote_gapless_next(
         &self,
         expected_video_id: &str,
-    ) -> Option<(usize, PlayerQueueItem, Option<String>)> {
-        let (result, snapshot) = {
+        token: &GaplessToken,
+    ) -> Option<(usize, VideoDetails)> {
+        let (index, details, snapshot) = {
             let mut guard = self.state.write().await;
             let next_idx = {
                 let queue = guard.queue.as_ref()?;
@@ -500,22 +545,49 @@ impl PlayerStateStore {
                 }
             };
 
-            let queue = guard.queue.as_mut().map(Arc::make_mut)?;
-            if queue.items.get(next_idx)?.video_id != expected_video_id {
+            if next_idx != token.index
+                || !Arc::ptr_eq(&token.queue, &self.queue_rev)
+                || !token.is_current()
+                || guard.queue.as_ref()?.items.get(next_idx)?.video_id != expected_video_id
+            {
                 return None;
             }
 
+            let queue = Arc::make_mut(guard.queue.as_mut()?);
+            let item = &queue.items[next_idx];
+            let details = VideoDetails {
+                id: item.video_id.clone(),
+                title: item.title.clone(),
+                author: item.author.clone(),
+                album: item.album.clone(),
+                album_id: item.album_id.clone(),
+                channel_id: item.channel_id.clone().unwrap_or_default(),
+                duration_seconds: item.duration_seconds,
+                thumbnails: item.thumbnails.clone(),
+                video_type: crate::VideoType::MusicAudio,
+                like_status: LikeStatus::Unknown,
+                is_live: false,
+            };
+            if !token.is_current() {
+                return None;
+            }
             queue.selected_item_index = next_idx;
             for (idx, item) in queue.items.iter_mut().enumerate() {
                 item.selected = idx == next_idx;
             }
             self.queue_rev.fetch_add(1, Ordering::AcqRel);
-            let selected = queue.items[next_idx].clone();
-            let playlist_id = guard.playlist_id.clone();
-            ((next_idx, selected, playlist_id), guard.clone())
+            self.playback_generation.fetch_add(1, Ordering::AcqRel);
+            guard.video_details = Some(details.clone());
+            guard.video_progress = 0.0;
+            guard.has_full_metadata = true;
+            if guard.track_state != VideoState::Paused {
+                guard.track_state = VideoState::Playing;
+            }
+            (next_idx, details, guard.clone())
         };
         let _ = self.tx.send(PlayerEvent::StateChanged(snapshot));
-        Some(result)
+        let _ = self.tx.send(PlayerEvent::NewPlayback(details.clone()));
+        Some((index, details))
     }
 }
 
@@ -964,6 +1036,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn gapless_rejects_reordered_duplicate_at_same_index() {
+        let store = PlayerStateStore::new(80, false);
+        store
+            .set_queue_items(vec![make_item("B"), make_item("A"), make_item("A")], 0)
+            .await;
+        let token = store.gapless_token(1, 1, store.queue_revision(), Default::default(), 0);
+        store.move_in_queue(2, 1).await;
+        assert!(!token.is_current());
+        assert!(store.try_promote_gapless_next("A", &token).await.is_none());
+        assert_eq!(
+            store.get_state().await.queue.unwrap().selected_item_index,
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn try_promote_gapless_next_validates_identity_before_mutating() {
         let store = PlayerStateStore::new(80, false);
         store
@@ -971,8 +1059,29 @@ mod tests {
             .await;
         let rev_before = store.queue_revision();
 
+        let epoch = Arc::new(AtomicU64::new(0));
+        let token = |idx| {
+            store.gapless_token(
+                7,
+                idx,
+                store.queue_revision(),
+                epoch.clone(),
+                epoch.load(Ordering::Acquire),
+            )
+        };
+        let cleared = token(1);
+        epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(store
+            .try_promote_gapless_next("B", &cleared)
+            .await
+            .is_none());
+        let stale = token(1);
+
         // Stale event for "C" must not mutate selection or queue_revision.
-        assert!(store.try_promote_gapless_next("C").await.is_none());
+        assert!(store
+            .try_promote_gapless_next("C", &token(1))
+            .await
+            .is_none());
         let st = store.get_state().await;
         assert_eq!(st.queue.as_ref().unwrap().selected_item_index, 0);
         assert!(st.queue.as_ref().unwrap().items[0].selected);
@@ -980,7 +1089,10 @@ mod tests {
         assert_eq!(store.queue_revision(), rev_before);
 
         // Stale event for duplicate "A" at index 2 must not jump over "B" at index 1.
-        assert!(store.try_promote_gapless_next("A").await.is_none());
+        assert!(store
+            .try_promote_gapless_next("A", &token(2))
+            .await
+            .is_none());
         assert_eq!(
             store
                 .get_state()
@@ -993,22 +1105,39 @@ mod tests {
         );
 
         // Matching next item "B" promotes atomically and bumps queue_revision.
-        let (idx, item, _) = store.try_promote_gapless_next("B").await.unwrap();
+        let (idx, item) = store
+            .try_promote_gapless_next("B", &token(1))
+            .await
+            .unwrap();
         assert_eq!(idx, 1);
-        assert_eq!(item.video_id, "B");
+        assert_eq!(item.id, "B");
         assert!(store.queue_revision() > rev_before);
 
+        assert!(!stale.is_current());
         // RepeatMode::One promotes index 1 ("B") again.
         store.set_repeat_mode(RepeatMode::One).await;
-        let (idx_one, item_one, _) = store.try_promote_gapless_next("B").await.unwrap();
+        let (idx_one, item_one) = store
+            .try_promote_gapless_next("B", &token(1))
+            .await
+            .unwrap();
         assert_eq!(idx_one, 1);
-        assert_eq!(item_one.video_id, "B");
+        assert_eq!(item_one.id, "B");
 
         // Advance to index 2 ("A") with RepeatMode::All, then wrap to index 0 ("A").
         store.set_repeat_mode(RepeatMode::All).await;
-        let (idx_two, _, _) = store.try_promote_gapless_next("A").await.unwrap();
+        let (idx_two, _) = store
+            .try_promote_gapless_next("A", &token(2))
+            .await
+            .unwrap();
         assert_eq!(idx_two, 2);
-        let (idx_wrap, _, _) = store.try_promote_gapless_next("A").await.unwrap();
+        assert!(store
+            .try_promote_gapless_next("A", &token(2))
+            .await
+            .is_none());
+        let (idx_wrap, _) = store
+            .try_promote_gapless_next("A", &token(0))
+            .await
+            .unwrap();
         assert_eq!(idx_wrap, 0);
     }
 }

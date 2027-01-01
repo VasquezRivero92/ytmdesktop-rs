@@ -30,6 +30,7 @@ enum SaveRequest {
 pub struct ConfigSaver {
     tx: mpsc::Sender<SaveRequest>,
     seq: Arc<AtomicU64>,
+    auth_epoch: EpochProvider,
     latest_debounced: Arc<Mutex<Option<(u64, AppConfig)>>>,
     debounce_notify: Arc<Notify>,
 }
@@ -77,6 +78,7 @@ impl ConfigSaver {
         let slot_worker = latest_debounced.clone();
         let notify_worker = debounce_notify.clone();
 
+        let auth_epoch = auth_epoch_provider.clone();
         tokio::spawn(async move {
             let mut last_persisted_rev: u64 = 0;
             let mut pending: Option<(u64, AppConfig)> = None;
@@ -88,8 +90,11 @@ impl ConfigSaver {
                 tokio::select! {
                     biased;
                     maybe_req = rx.recv() => {
-                        if let Some((rev, snap)) = take_newer_debounced(&slot_worker, last_persisted_rev, pending.as_ref().map(|(r, _)| *r)) {
-                            pending = Some((rev, snap));
+                        // Immediate saves leave the slot and its notification together.
+                        if !matches!(&maybe_req, Some(SaveRequest::Immediate { .. })) {
+                            if let Some((rev, snap)) = take_newer_debounced(&slot_worker, last_persisted_rev, pending.as_ref().map(|(r, _)| *r)) {
+                                pending = Some((rev, snap));
+                            }
                         }
                         let Some(req) = maybe_req else {
                             if let Some((rev, snap)) = pending.take() {
@@ -101,14 +106,11 @@ impl ConfigSaver {
                         };
                         match req {
                             SaveRequest::Immediate { rev, snapshot, sync_vault, expected_auth_epoch, ack } => {
-                                debounce_active = false;
                                 if rev <= last_persisted_rev {
-                                    let _ = ack.send(Ok(()));
+                                    let _ = ack.send(if sync_vault {
+                                        Err("Vault save superseded by a newer revision".into())
+                                    } else { Ok(()) });
                                     continue;
-                                }
-                                // Discard any older pending debounced snapshot superseded by this immediate save.
-                                if pending.as_ref().is_some_and(|(p_rev, _)| *p_rev <= rev) {
-                                    pending = None;
                                 }
                                 let res = persist_snapshot(
                                     &path,
@@ -120,6 +122,10 @@ impl ConfigSaver {
                                 ).await;
                                 if res.is_ok() {
                                     last_persisted_rev = rev;
+                                    if pending.as_ref().is_some_and(|(r, _)| *r <= rev) {
+                                        pending = None;
+                                        debounce_active = false;
+                                    }
                                 }
                                 let _ = ack.send(res);
                             }
@@ -189,6 +195,7 @@ impl ConfigSaver {
         Self {
             tx,
             seq,
+            auth_epoch,
             latest_debounced,
             debounce_notify,
         }
@@ -205,46 +212,67 @@ impl ConfigSaver {
         rev
     }
 
-    pub async fn save_now(&self, snapshot: AppConfig) -> Result<(), String> {
-        self.save_now_internal(snapshot, false, None).await
+    // Assign revisions and enqueue synchronously while the caller still owns
+    // the snapshot lock. Only capacity waits and acknowledgements are async.
+    pub fn save_now(&self, snapshot: AppConfig) -> PersistFuture {
+        self.save_now_internal(snapshot, false, None)
     }
 
-    pub async fn save_now_with_vault(&self, snapshot: AppConfig) -> Result<(), String> {
-        self.save_now_internal(snapshot, true, None).await
+    pub fn save_now_with_vault(&self, snapshot: AppConfig) -> PersistFuture {
+        self.save_now_with_vault_for_epoch(snapshot, (self.auth_epoch)())
     }
 
-    pub async fn save_now_with_vault_for_epoch(
+    pub fn save_now_with_vault_for_epoch(
         &self,
         snapshot: AppConfig,
         expected_auth_epoch: u64,
-    ) -> Result<(), String> {
+    ) -> PersistFuture {
         self.save_now_internal(snapshot, true, Some(expected_auth_epoch))
-            .await
     }
 
-    async fn save_now_internal(
+    fn save_now_internal(
         &self,
         snapshot: AppConfig,
         sync_vault: bool,
         expected_auth_epoch: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> PersistFuture {
         let rev = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.tx
-            .send(SaveRequest::Immediate {
+        let (ack, response) = oneshot::channel();
+        self.submit(
+            SaveRequest::Immediate {
                 rev,
                 snapshot,
                 sync_vault,
                 expected_auth_epoch,
-                ack: ack_tx,
+                ack,
+            },
+            response,
+            Duration::from_secs(5),
+        )
+    }
+
+    fn submit(
+        &self,
+        request: SaveRequest,
+        response: oneshot::Receiver<Result<(), String>>,
+        timeout: Duration,
+    ) -> PersistFuture {
+        let tx = self.tx.clone();
+        let pending = tx.try_send(request);
+        Box::pin(async move {
+            tokio::time::timeout(timeout, async {
+                if let Err(e) = pending {
+                    tx.send(e.into_inner())
+                        .await
+                        .map_err(|_| "ConfigSaver channel closed".to_string())?;
+                }
+                response
+                    .await
+                    .map_err(|_| "ConfigSaver task dropped ack".to_string())?
             })
             .await
-            .map_err(|_| "ConfigSaver channel closed".to_string())?;
-        match tokio::time::timeout(Duration::from_secs(5), ack_rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ConfigSaver task dropped ack".to_string()),
-            Err(_) => Err("ConfigSaver immediate save timed out".to_string()),
-        }
+            .map_err(|_| "ConfigSaver request timed out".to_string())?
+        })
     }
 
     pub async fn flush(
@@ -256,19 +284,16 @@ impl ConfigSaver {
             let rev = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
             (rev, snap)
         });
-        let (ack_tx, ack_rx) = oneshot::channel();
-        self.tx
-            .send(SaveRequest::Flush {
+        let (ack, response) = oneshot::channel();
+        self.submit(
+            SaveRequest::Flush {
                 final_snapshot: final_with_rev,
-                ack: ack_tx,
-            })
-            .await
-            .map_err(|_| "ConfigSaver channel closed".to_string())?;
-        match tokio::time::timeout(timeout, ack_rx).await {
-            Ok(Ok(res)) => res,
-            Ok(Err(_)) => Err("ConfigSaver task dropped flush ack".to_string()),
-            Err(_) => Err("ConfigSaver flush timed out".to_string()),
-        }
+                ack,
+            },
+            response,
+            timeout,
+        )
+        .await
     }
 
     pub fn flush_blocking(
@@ -283,8 +308,7 @@ impl ConfigSaver {
 
 impl ConfigPersistence for ConfigSaver {
     fn save_now_with_vault(&self, snapshot: AppConfig) -> PersistFuture {
-        let saver = self.clone();
-        Box::pin(async move { saver.save_now_with_vault(snapshot).await })
+        ConfigSaver::save_now_with_vault(self, snapshot)
     }
 }
 
@@ -338,6 +362,53 @@ async fn persist_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn flush_deadline_includes_backpressure() {
+        let (tx, _rx) = mpsc::channel(1);
+        let saver = ConfigSaver {
+            tx,
+            seq: Default::default(),
+            auth_epoch: Arc::new(|| 0),
+            latest_debounced: Default::default(),
+            debounce_notify: Default::default(),
+        };
+        let _pending = saver.save_now(AppConfig::default());
+        assert_eq!(saver.tx.capacity(), 0);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            saver.flush(None, Duration::from_millis(20)),
+        )
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().contains("timed out"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pairing_snapshot_queued_before_logout_cannot_overwrite_logout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let epoch = Arc::new(AtomicU64::new(1));
+        let reader = epoch.clone();
+        let saver = ConfigSaver::spawn_to_path_with_epoch(
+            path.clone(),
+            Duration::ZERO,
+            PlayerStateStore::new(80, false),
+            Arc::new(move || reader.load(Ordering::Acquire)),
+        );
+        let mut stale = AppConfig::default();
+        stale.state.volume = 12;
+        let pairing = ConfigPersistence::save_now_with_vault(&saver, stale);
+        epoch.store(2, Ordering::Release);
+        let mut current = AppConfig::default();
+        current.state.volume = 83;
+        saver
+            .save_now_with_vault_for_epoch(current, 2)
+            .await
+            .unwrap();
+        assert!(pairing.await.is_err());
+        assert_eq!(AppConfig::load_from_path(&path).unwrap().state.volume, 83);
+    }
 
     #[tokio::test]
     async fn config_saver_coalesces_rapid_saves_and_persists_latest() {
@@ -459,5 +530,44 @@ mod tests {
 
         let res = saver.save_now(AppConfig::default()).await;
         assert!(res.is_err());
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_debounced_save_survives_older_immediate_save() {
+        for delay in [Duration::ZERO, Duration::from_millis(20)] {
+            verify_interleaved_saves(delay).await;
+        }
+    }
+
+    async fn verify_interleaved_saves(delay: Duration) {
+        use std::{
+            future::Future,
+            task::{Context, Poll, Waker},
+            time::Duration,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let saver =
+            ConfigSaver::spawn_to_path(path.clone(), delay, PlayerStateStore::new(80, false));
+        let mut older = AppConfig::default();
+        older.state.volume = 10;
+        let mut immediate = Box::pin(saver.save_now(older));
+        assert!(matches!(
+            immediate
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ));
+        let mut newer = AppConfig::default();
+        newer.state.volume = 91;
+        saver.schedule_save(newer);
+        immediate.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !AppConfig::load_from_path(&path).is_ok_and(|cfg| cfg.state.volume == 91) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("newer snapshot was never persisted without a flush");
+        assert_eq!(AppConfig::load_from_path(&path).unwrap().state.volume, 91);
     }
 }

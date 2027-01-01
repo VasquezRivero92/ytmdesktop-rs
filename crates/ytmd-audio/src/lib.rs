@@ -1,3 +1,4 @@
+use ytmd_core::store::GaplessToken;
 pub mod decoder;
 pub mod dsp;
 pub mod gapless;
@@ -10,13 +11,13 @@ use decoder::{
     open_decode_file_cancellable, open_decode_prefetched, open_decode_session_cancellable,
     DecodeControl, OpenedStream,
 };
-use dsp::{DspSource, SharedDsp, VISUALIZER_BANDS};
+use dsp::{SharedDsp, VISUALIZER_BANDS};
 use gapless::{GaplessChainSource, GaplessQueued, GaplessSlot, GaplessTransition};
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{OutputStream, OutputStreamHandle, Sink};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -201,8 +202,9 @@ struct LatestAudioControls {
     seek: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct GaplessTransitionEvent {
+    pub token: GaplessToken,
     pub generation: u64,
     pub video_id: String,
 }
@@ -230,6 +232,7 @@ enum AudioCommand {
         content_length: Option<u64>,
     },
     StageGaplessNext {
+        token: GaplessToken,
         video_id: String,
         url: String,
         mime_type: String,
@@ -237,6 +240,7 @@ enum AudioCommand {
         content_length: Option<u64>,
     },
     StageGaplessFile {
+        token: GaplessToken,
         video_id: String,
         path: PathBuf,
     },
@@ -252,6 +256,7 @@ pub struct AudioEngine {
     latest_controls: Arc<Mutex<LatestAudioControls>>,
     wake_tx: Sender<()>,
     status: Arc<Mutex<AudioStatus>>,
+    gapless_epoch: Arc<AtomicU64>,
     gapless_events: Arc<Mutex<VecDeque<GaplessTransitionEvent>>>,
     dsp: SharedDsp,
 }
@@ -265,6 +270,7 @@ impl AudioEngine {
             latest_controls: Default::default(),
             wake_tx: channel::bounded(1).0,
             status: Default::default(),
+            gapless_epoch: Default::default(),
             gapless_events: Default::default(),
             dsp: SharedDsp::new(),
         }
@@ -304,6 +310,7 @@ impl AudioEngine {
             latest_controls,
             wake_tx,
             status,
+            gapless_epoch: Default::default(),
             gapless_events,
             dsp,
         })
@@ -371,6 +378,7 @@ impl AudioEngine {
         amplitude: f32,
         muted: bool,
     ) {
+        self.gapless_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.send_cmd(AudioCommand::LoadAndPlay {
             video_id,
             url,
@@ -383,6 +391,7 @@ impl AudioEngine {
     }
 
     pub fn load_file_and_play(&self, path: PathBuf, amplitude: f32, muted: bool) {
+        self.gapless_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.send_cmd(AudioCommand::LoadFileAndPlay {
             path,
             amplitude,
@@ -409,6 +418,7 @@ impl AudioEngine {
 
     pub fn stage_gapless_next(
         &self,
+        token: GaplessToken,
         video_id: String,
         url: String,
         mime_type: String,
@@ -416,6 +426,7 @@ impl AudioEngine {
         content_length: Option<u64>,
     ) {
         let _ = self.send_cmd(AudioCommand::StageGaplessNext {
+            token,
             video_id,
             url,
             mime_type,
@@ -424,11 +435,23 @@ impl AudioEngine {
         });
     }
 
-    pub fn stage_gapless_file(&self, video_id: String, path: PathBuf) {
-        let _ = self.send_cmd(AudioCommand::StageGaplessFile { video_id, path });
+    pub fn stage_gapless_file(&self, token: GaplessToken, video_id: String, path: PathBuf) {
+        let _ = self.send_cmd(AudioCommand::StageGaplessFile {
+            token,
+            video_id,
+            path,
+        });
+    }
+
+    pub fn gapless_epoch(&self) -> (Arc<AtomicU64>, u64) {
+        (
+            self.gapless_epoch.clone(),
+            self.gapless_epoch.load(Ordering::Acquire),
+        )
     }
 
     pub fn clear_gapless_next(&self) {
+        self.gapless_epoch.fetch_add(1, Ordering::AcqRel);
         let _ = self.send_cmd(AudioCommand::ClearGaplessNext);
     }
 
@@ -448,6 +471,7 @@ impl AudioEngine {
     }
 
     pub fn try_stop(&self) -> std::result::Result<(), AudioCommandError> {
+        self.gapless_epoch.fetch_add(1, Ordering::AcqRel);
         self.send_critical(CriticalAudioCommand::Stop)
     }
 
@@ -479,6 +503,7 @@ impl AudioEngine {
     }
 
     pub fn seek(&self, seconds: f64) {
+        self.gapless_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut guard) = self.latest_controls.lock() {
             guard.seek = Some(seconds.max(0.0));
         }
@@ -543,6 +568,7 @@ enum OpenResult {
     },
     GaplessReady {
         parent_generation: u64,
+        token: GaplessToken,
         video_id: String,
         opened: Box<OpenedStream>,
     },
@@ -555,6 +581,7 @@ enum OpenResult {
 enum GaplessOpenJob {
     Network {
         parent_generation: u64,
+        token: GaplessToken,
         video_id: String,
         url: String,
         mime_type: String,
@@ -564,6 +591,7 @@ enum GaplessOpenJob {
     },
     File {
         parent_generation: u64,
+        token: GaplessToken,
         video_id: String,
         path: PathBuf,
         cancel: Arc<AtomicBool>,
@@ -733,7 +761,8 @@ impl FadeRamp {
                 .elapsed_frames
                 .saturating_add(delta_frames)
                 .min(self.total_frames);
-            self.last_played_samples = played_samples;
+            // Keep an incomplete interleaved frame for the next tick.
+            self.last_played_samples += delta_frames * self.channels as u64;
         }
     }
 
@@ -1198,9 +1227,10 @@ fn audio_thread_main(
     let gapless_open_tx = open_tx;
     let gapless_worker =
         match LatestSlotWorker::spawn("ytmd-gapless-open-worker", move |job: GaplessOpenJob| {
-            let (parent_generation, video_id, res) = match job {
+            let (parent_generation, token, video_id, res) = match job {
                 GaplessOpenJob::Network {
                     parent_generation,
+                    token,
                     video_id,
                     url,
                     mime_type,
@@ -1224,10 +1254,11 @@ fn audio_thread_main(
                         }
                         return;
                     }
-                    (parent_generation, video_id, res)
+                    (parent_generation, token, video_id, res)
                 }
                 GaplessOpenJob::File {
                     parent_generation,
+                    token,
                     video_id,
                     path,
                     cancel,
@@ -1242,7 +1273,7 @@ fn audio_thread_main(
                         }
                         return;
                     }
-                    (parent_generation, video_id, res)
+                    (parent_generation, token, video_id, res)
                 }
             };
             match res {
@@ -1250,6 +1281,7 @@ fn audio_thread_main(
                     if gapless_open_tx
                         .send(OpenResult::GaplessReady {
                             parent_generation,
+                            token,
                             video_id,
                             opened: Box::new(opened),
                         })
@@ -1737,13 +1769,19 @@ fn audio_thread_main(
                     });
                 }
                 AudioCommand::StageGaplessNext {
+                    token,
                     video_id,
                     url,
                     mime_type,
                     user_agent,
                     content_length,
                 } => {
-                    if crossfade_secs > 0.05 || !track_loaded || active_gapless_slot.is_none() {
+                    if !token.is_current()
+                        || token.generation != sessions.generation
+                        || crossfade_secs > 0.05
+                        || !track_loaded
+                        || active_gapless_slot.is_none()
+                    {
                         continue;
                     }
                     cancel_token(&mut active_gapless_cancel);
@@ -1751,6 +1789,7 @@ fn audio_thread_main(
                     active_gapless_cancel = Some(cancel.clone());
                     gapless_worker.submit(GaplessOpenJob::Network {
                         parent_generation: sessions.generation,
+                        token,
                         video_id,
                         url,
                         mime_type,
@@ -1759,8 +1798,17 @@ fn audio_thread_main(
                         cancel,
                     });
                 }
-                AudioCommand::StageGaplessFile { video_id, path } => {
-                    if crossfade_secs > 0.05 || !track_loaded || active_gapless_slot.is_none() {
+                AudioCommand::StageGaplessFile {
+                    token,
+                    video_id,
+                    path,
+                } => {
+                    if !token.is_current()
+                        || token.generation != sessions.generation
+                        || crossfade_secs > 0.05
+                        || !track_loaded
+                        || active_gapless_slot.is_none()
+                    {
                         continue;
                     }
                     cancel_token(&mut active_gapless_cancel);
@@ -1768,6 +1816,7 @@ fn audio_thread_main(
                     active_gapless_cancel = Some(cancel.clone());
                     gapless_worker.submit(GaplessOpenJob::File {
                         parent_generation: sessions.generation,
+                        token,
                         video_id,
                         path,
                         cancel,
@@ -1936,7 +1985,7 @@ fn audio_thread_main(
                                 gapless_slot.clone(),
                                 Some(gapless_trans_tx.clone()),
                             );
-                            let dsp_source = DspSource::new(gapless_source, dsp.clone());
+                            let dsp_source = gapless_source.with_dsp(dsp.clone());
                             if let Some(pos) = pending_seek.take() {
                                 new_session.control.request_seek(pos);
                             }
@@ -1974,11 +2023,13 @@ fn audio_thread_main(
                 }
                 OpenResult::GaplessReady {
                     parent_generation,
+                    token,
                     video_id,
                     opened,
                 } => {
                     let opened = *opened;
-                    let compatible = parent_generation == sessions.generation
+                    let compatible = token.is_current()
+                        && parent_generation == sessions.generation
                         && crossfade_secs <= 0.05
                         && sessions.active.as_ref().is_some_and(|active| {
                             active.control.sample_rate == opened.control.sample_rate
@@ -1993,6 +2044,7 @@ fn audio_thread_main(
                         }
                         slot.stage(GaplessQueued {
                             generation: parent_generation,
+                            token,
                             video_id,
                             source: opened.source,
                             control: opened.control,
@@ -2061,6 +2113,7 @@ fn audio_thread_main(
                 if let Ok(mut q) = gapless_events.lock() {
                     q.push_back(GaplessTransitionEvent {
                         generation: trans.generation,
+                        token: trans.token,
                         video_id: trans.video_id,
                     });
                 }
@@ -2106,6 +2159,7 @@ fn audio_thread_main(
             if let Ok(mut q) = gapless_events.lock() {
                 q.push_back(GaplessTransitionEvent {
                     generation: trans.generation,
+                    token: trans.token,
                     video_id: trans.video_id,
                 });
             }
@@ -2199,7 +2253,7 @@ fn audio_thread_main(
                         if let Ok(mut q) = gapless_events.lock() {
                             q.push_back(GaplessTransitionEvent {
                                 generation: trans.generation,
-                                video_id: trans.video_id,
+                                token: trans.token, video_id: trans.video_id,
                             });
                         }
                     }
@@ -2220,6 +2274,23 @@ fn audio_thread_main(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn ten_second_crossfade_keeps_partial_frames_between_updates() {
+        for (rate, channels) in [(44_100, 2), (48_000, 6)] {
+            let mut incoming = FadeRamp::new(Duration::from_secs(10), rate, channels, 0, true);
+            let mut outgoing = FadeRamp::new(Duration::from_secs(10), rate, channels, 0, false);
+            let samples = rate as u64 * channels as u64 * 10;
+            for count in (0..samples).step_by(257).chain([samples]) {
+                incoming.advance_from_samples(count, false);
+                outgoing.advance_from_samples(count, false);
+                assert_eq!(incoming.elapsed_frames, count / channels as u64);
+                assert!((incoming.gain() + outgoing.gain() - 1.0).abs() < 1e-6);
+            }
+            assert!(incoming.is_complete() && outgoing.is_complete());
+            assert_eq!(outgoing.gain(), 0.0);
+        }
+    }
 
     #[test]
     fn fade_ramp_respects_pause_and_mute() {
@@ -2322,8 +2393,7 @@ mod tests {
     fn test_decode_control(cancel: Arc<AtomicBool>) -> Arc<DecodeControl> {
         Arc::new(DecodeControl {
             cancel,
-            flush: Arc::new(AtomicBool::new(false)),
-            seek_ms: Arc::new(std::sync::atomic::AtomicI64::new(-1)),
+            seek: Default::default(),
             seek_base_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             played_samples: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             underrun_samples: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -2441,6 +2511,7 @@ mod tests {
         let (wake_tx, wake_rx) = channel::bounded::<()>(1);
         let latest_controls = Arc::new(Mutex::new(LatestAudioControls::default()));
         let engine = AudioEngine {
+            gapless_epoch: Default::default(),
             critical_tx,
             normal_tx,
             latest_controls: latest_controls.clone(),
@@ -2502,6 +2573,7 @@ mod tests {
         let (wake_tx, _wake_rx) = channel::bounded::<()>(1);
         let gapless_events = Arc::new(Mutex::new(VecDeque::new()));
         let engine = AudioEngine {
+            gapless_epoch: Default::default(),
             critical_tx,
             normal_tx,
             latest_controls: Default::default(),
@@ -2511,7 +2583,14 @@ mod tests {
             dsp: SharedDsp::new(),
         };
 
+        let store = ytmd_core::PlayerStateStore::new(80, false);
+        let token = || {
+            let (epoch, expected) = engine.gapless_epoch();
+            store.gapless_token(42, 1, store.queue_revision(), epoch, expected)
+        };
+        let staged = token();
         engine.stage_gapless_next(
+            staged.clone(),
             "vid_next".to_string(),
             "https://example.com/audio.m4a".to_string(),
             "audio/mp4".to_string(),
@@ -2519,6 +2598,10 @@ mod tests {
             Some(12345),
         );
         engine.clear_gapless_next();
+        assert!(!staged.is_current());
+        let seeking = token();
+        engine.seek(5.0);
+        assert!(!seeking.is_current());
         assert!(matches!(
             normal_rx.try_recv(),
             Ok(AudioCommand::StageGaplessNext { .. })
@@ -2532,17 +2615,15 @@ mod tests {
             .lock()
             .unwrap()
             .push_back(GaplessTransitionEvent {
+                token: staged,
                 generation: 42,
                 video_id: "vid_next".to_string(),
             });
-        assert_eq!(
-            engine.take_gapless_transition(),
-            Some(GaplessTransitionEvent {
-                generation: 42,
-                video_id: "vid_next".to_string(),
-            })
-        );
-        assert_eq!(engine.take_gapless_transition(), None);
+        let event = engine.take_gapless_transition().unwrap();
+        assert_eq!(event.generation, 42);
+        assert_eq!(event.video_id, "vid_next");
+        assert!(!event.token.is_current());
+        assert!(engine.take_gapless_transition().is_none());
     }
 
     #[test]
@@ -2552,6 +2633,7 @@ mod tests {
         let (normal_tx, _normal_rx) = channel::bounded::<AudioCommand>(COMMAND_CHANNEL_CAPACITY);
         let (wake_tx, _wake_rx) = channel::bounded::<()>(1);
         let engine = AudioEngine {
+            gapless_epoch: Default::default(),
             critical_tx,
             normal_tx,
             latest_controls: Default::default(),

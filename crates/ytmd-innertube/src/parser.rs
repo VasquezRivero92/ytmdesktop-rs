@@ -51,17 +51,42 @@ fn parse_thumbnails(v: &Value) -> Vec<Thumbnail> {
 }
 
 pub fn parse_duration_secs(text: &str) -> u64 {
-    let parts: Vec<u64> = text
-        .trim()
-        .split(':')
-        .filter_map(|p| p.trim().parse::<u64>().ok())
-        .collect();
-    match parts.as_slice() {
-        [s] => *s,
-        [m, s] => m * 60 + s,
-        [h, m, s] => h * 3600 + m * 60 + s,
-        _ => 0,
+    let mut total = 0u64;
+    for (index, part) in text.trim().split(':').enumerate() {
+        if index > 2 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        let Ok(value) = part.parse::<u64>() else {
+            return 0;
+        };
+        if index > 0 && value >= 60 {
+            return 0;
+        }
+        let Some(next) = total.checked_mul(60).and_then(|n| n.checked_add(value)) else {
+            return 0;
+        };
+        total = next;
     }
+    total
+}
+
+#[test]
+fn duration_rejects_invalid_fields_and_overflow() {
+    for input in [
+        "1:invalid:30",
+        "1::30",
+        "1:60",
+        "1:60:00",
+        "+7",
+        "1:2:3:4",
+        "18446744073709551615:00",
+        "307445734561825860:16",
+    ] {
+        assert_eq!(parse_duration_secs(input), 0, "{input}");
+    }
+    assert_eq!(parse_duration_secs("307445734561825860:15"), u64::MAX);
+    assert_eq!(parse_duration_secs(" 1:02:03 "), 3723);
+    assert_eq!(parse_duration_secs("90"), 90);
 }
 
 fn collect_objects_by_key<'a>(val: &'a Value, key: &str, out: &mut Vec<&'a Value>) {

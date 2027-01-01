@@ -40,14 +40,30 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Measure offline PCM and DSP processing in release mode
+        run: cargo test --locked --release -p ytmd-audio --test silent_callback -- --nocapture
+
       - name: Test remote controls with simulated responses
         run: node tests/remote.mjs
+
+      - name: Test benchmark accounting and early exit
+        run: ./tools/run-soak-and-bench.ps1 -SelfTest
 
       - name: Build desktop and installer
         run: |
           cargo build --release --locked -p ytmd-app
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path installer/Cargo.toml
+
+      - name: Generate Windows dependency inventories
+        run: python tools/build-sbom.py
+
+      - name: Retain release inventories
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-sbom
+          path: dist/sbom/*.cdx.json
+          if-no-files-found: error
 
   linux-auxiliary:
     name: Auxiliary Core & InnerTube Tests (Linux)
@@ -63,3 +79,19 @@ jobs:
 
       - name: Run ytmd-core and ytmd-innertube tests
         run: cargo test -p ytmd-core -p ytmd-innertube --locked
+
+  pcm-loom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path tests/pcm-model/Cargo.toml --features model
+
+  pcm-miri:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - run: cargo miri test --locked --manifest-path tests/pcm-model/Cargo.toml

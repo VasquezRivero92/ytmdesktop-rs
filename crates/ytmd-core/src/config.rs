@@ -571,9 +571,26 @@ impl AppConfig {
         let mut temp = tempfile::NamedTempFile::new_in(parent)?;
         std::io::Write::write_all(&mut temp, serialized.as_bytes())?;
         temp.as_file().sync_all()?;
-        temp.persist(path)
-            .with_context(|| format!("Failed to write config to {}", path.display()))?;
-        Ok(())
+        // A Windows reader can temporarily prevent replacing an open file.
+        let mut attempt = 0;
+        loop {
+            match temp.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if cfg!(windows)
+                        && attempt < 4
+                        && matches!(err.error.raw_os_error(), Some(5 | 32 | 33)) =>
+                {
+                    temp = err.file;
+                    std::thread::sleep(std::time::Duration::from_millis(5 << attempt));
+                    attempt += 1;
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to write config to {}", path.display()))
+                }
+            }
+        }
     }
 }
 

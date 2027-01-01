@@ -191,16 +191,16 @@ pub fn dock(
                     ] {
                         if ui.button(caption).clicked() {
                             let _ = tx.send(cmd);
-                            ui.close_menu();
+                            ui.close_kind(egui::UiKind::Menu);
                         }
                     }
                     if ui.button("Video").clicked() {
                         *video = !*video;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                     if ui.button("Miniplayer").clicked() {
                         *mini = true;
-                        ui.close_menu();
+                        ui.close_kind(egui::UiKind::Menu);
                     }
                 });
             });
